@@ -29,7 +29,12 @@ class NanoVectorDBStorage(BaseVectorStorage):
         self._client = None
         self._storage_lock = None
         self.storage_updated = None
-
+        self.upsert_cache = {}
+        self.lazy_delete_cache = []
+        self.total_time={
+            "embed":0.0,
+            "upsert":0.0
+        }
         # Use global config value if specified, otherwise use default
         kwargs = self.global_config.get("vector_db_storage_cls_kwargs", {})
         cosine_threshold = kwargs.get("cosine_better_than_threshold")
@@ -98,7 +103,6 @@ class NanoVectorDBStorage(BaseVectorStorage):
         # logger.debug(f"[{self.workspace}] Inserting {len(data)} to {self.namespace}")
         if not data:
             return
-
         current_time = int(time.time())
         list_data = [
             {
@@ -108,16 +112,14 @@ class NanoVectorDBStorage(BaseVectorStorage):
             }
             for k, v in data.items()
         ]
-        contents = [v["content"] for v in data.values()]
+        contents = [v["content"] for v in list_data]
         batches = [
             contents[i : i + self._max_batch_size]
             for i in range(0, len(contents), self._max_batch_size)
         ]
-
         # Execute embedding outside of lock to avoid long lock times
         embedding_tasks = [self.embedding_func(batch) for batch in batches]
         embeddings_list = await asyncio.gather(*embedding_tasks)
-
         embeddings = np.concatenate(embeddings_list)
         if len(embeddings) == len(list_data):
             for i, d in enumerate(list_data):
@@ -135,11 +137,28 @@ class NanoVectorDBStorage(BaseVectorStorage):
             logger.error(
                 f"[{self.workspace}] embedding is not 1-1 with data, {len(embeddings)} != {len(list_data)}"
             )
-
+    async def batch_upsert(self, data: dict[str, dict[str, Any]]) -> None:
+        """
+        Importance notes:
+        1. Changes will be persisted to disk during the next index_done_callback
+        2. Only one process should updating the storage at a time before index_done_callback,
+           KG-storage-log should be used to avoid data corruption
+        """
+        # logger.debug(f"[{self.workspace}] Inserting {len(data)} to {self.namespace}")
+        self.upsert_cache.update(data)
+        vdb_batch_size = int(os.getenv("VDB_BATCH_SIZE", 1024))
+        if len(self.upsert_cache) >= vdb_batch_size:
+            await self.upsert(data = self.upsert_cache)
+            self.upsert_cache = {}
+    async def final_upsert(self):
+        if self.upsert_cache:
+            await self.upsert(data = self.upsert_cache)
+            self.upsert_cache = {}
     async def query(
         self, query: str, top_k: int, query_embedding: list[float] = None
     ) -> list[dict[str, Any]]:
         # Use provided embedding or compute it
+        # print("query:",query)  # Debug output disabled
         if query_embedding is not None:
             embedding = query_embedding
         else:
@@ -170,6 +189,23 @@ class NanoVectorDBStorage(BaseVectorStorage):
     async def client_storage(self):
         client = await self._get_client()
         return getattr(client, "_NanoVectorDB__storage")
+    
+    async def lazy_delete(self,ids:list[str]):
+        """
+        Importance notes:
+        1. Changes will be persisted to disk during the next index_done_callback
+        2. Only one process should updating the storage at a time before index_done_callback,
+           KG-storage-log should be used to avoid data corruption
+        """
+        self.lazy_delete_cache.extend(ids)
+        vdb_batch_size = int(os.getenv("VDB_BATCH_SIZE", 1024))
+        if len(self.lazy_delete_cache) >= vdb_batch_size:
+            await self.delete(ids = self.lazy_delete_cache)
+            self.lazy_delete_cache = []
+    async def final_lazy_delete(self):
+        if self.lazy_delete_cache:
+            await self.delete(ids = self.lazy_delete_cache)
+            self.lazy_delete_cache = []
 
     async def delete(self, ids: list[str]):
         """Delete vectors with specified IDs
@@ -267,6 +303,10 @@ class NanoVectorDBStorage(BaseVectorStorage):
 
     async def index_done_callback(self) -> bool:
         """Save data to disk"""
+        if self.upsert_cache:
+            await self.final_upsert()
+        if self.lazy_delete_cache:
+            await self.final_lazy_delete()
         async with self._storage_lock:
             # Check if storage was updated by another process
             if self.storage_updated.value:
@@ -381,7 +421,84 @@ class NanoVectorDBStorage(BaseVectorStorage):
                 vectors_dict[result["__id__"]] = vector_f32
 
         return vectors_dict
+    async def get_all_vectors(self) -> dict[str, list[float]]:
+        """Get vectors by their IDs, returning only ID and vector data for efficiency
 
+        Args:
+            ids: List of unique identifiers
+
+        Returns:
+            Dictionary mapping IDs to their vector embeddings
+            Format: {id: [vector_values], ...}
+        """
+        client = await self._get_client()
+        results = getattr(client, "_NanoVectorDB__storage")["data"]
+
+        vectors_dict = {}
+        for result in results:
+            if result and "vector" in result and "__id__" in result:
+                # Decompress vector data (Base64 + zlib + Float16 compressed)
+                decoded = base64.b64decode(result["vector"])
+                decompressed = zlib.decompress(decoded)
+                vector_f16 = np.frombuffer(decompressed, dtype=np.float16)
+                vector_f32 = vector_f16.astype(np.float32).tolist()
+                vectors_dict[result["__id__"]] = {
+                    "id": result["__id__"],
+                    "entity_name": result.get("entity_name"),
+                    "vector": vector_f32,
+                    "created_at": result.get("__created_at__"),
+                }
+
+        return vectors_dict
+    async def export_as_fvecs(self):
+        """Export the vector data as fvecs format"""
+        output_path = os.path.join(self.global_config["working_dir"], f"vdb_{self.namespace}.fvecs")
+        client = await self._get_client()
+        results = getattr(client, "_NanoVectorDB__storage")["data"]
+        # Collect vectors into a list for batch writing
+        vector_list = []
+        for result in results:
+            if result and "vector" in result and "__id__" in result:
+                # Decompress vector data (Base64 + zlib + Float16 compressed)
+                decoded = base64.b64decode(result["vector"])
+                decompressed = zlib.decompress(decoded)
+                vector_f16 = np.frombuffer(decompressed, dtype=np.float16)
+                vector_f32 = vector_f16.astype(np.float32)
+                vector_list.append(vector_f32)
+                
+        if vector_list:
+            vectors = np.stack(vector_list)  # (n, d)
+            n, d = vectors.shape
+            # Create dimension column: each row gets the same value d (int32)
+            dims = np.full((n, 1), d, dtype=np.int32)
+            # Concatenate dims and vectors
+            fvecs_data = np.hstack([dims, vectors.reshape(n, d)]).astype(np.float32)
+            with open(output_path, 'wb') as f:
+                for i in range(n):
+                    f.write(np.int32(d).tobytes())
+                    f.write(fvecs_data[i].tobytes())
+    async def export_as_txt(self):
+        """Export the vector data as txt format"""
+        output_path = os.path.join(self.global_config["working_dir"], f"vdb_{self.namespace}.txt")
+        client = await self._get_client()
+        results = getattr(client, "_NanoVectorDB__storage")["data"]
+        # Collect vectors into a list for batch writing
+        vector_list = []
+        for result in results:
+            if result and "vector" in result and "__id__" in result:
+                # Decompress vector data (Base64 + zlib + Float16 compressed)
+                decoded = base64.b64decode(result["vector"])
+                decompressed = zlib.decompress(decoded)
+                vector_f16 = np.frombuffer(decompressed, dtype=np.float16)
+                vector_f32 = vector_f16.astype(np.float32)
+                vector_list.append(vector_f32)
+        if vector_list:
+            vectors = np.stack(vector_list)  # (n, d)
+            n, d = vectors.shape
+            with open(output_path, 'w') as f:
+                f.write(f"{n} {d}\n")
+                for i in range(n):
+                    f.write(" ".join(str(x) for x in vectors[i]) + '\n')
     async def drop(self) -> dict[str, str]:
         """Drop all vector data from storage and clean up resources
 

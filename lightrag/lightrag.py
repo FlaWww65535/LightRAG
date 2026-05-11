@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from curses import raw
+import keyword
+import pprint
 import traceback
 import asyncio
 import configparser
@@ -10,6 +13,11 @@ import warnings
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from functools import partial
+import itertools
+from anyio import Semaphore
+from cv2 import compare
+from tqdm import tqdm
+from math import sqrt,ceil
 from typing import (
     Any,
     AsyncIterator,
@@ -22,11 +30,15 @@ from typing import (
     Optional,
     List,
     Dict,
+    Tuple,
     Union,
 )
+
+from shapely import force_2d
 from lightrag.prompt import PROMPTS
 from lightrag.exceptions import PipelineCancelledException
 from lightrag.constants import (
+    DEFAULT_EMBEDDING_FUNC_MAX_ASYNC,
     DEFAULT_MAX_GLEANING,
     DEFAULT_FORCE_LLM_SUMMARY_ON_MERGE,
     DEFAULT_TOP_K,
@@ -54,7 +66,7 @@ from lightrag.constants import (
     DEFAULT_MAX_FILE_PATHS,
     DEFAULT_FILE_PATH_MORE_PLACEHOLDER,
 )
-from lightrag.utils import get_env_value
+from lightrag.utils import get_env_value,make_relation_chunk_key,UnionFind
 
 from lightrag.kg import (
     STORAGES,
@@ -110,6 +122,8 @@ from lightrag.utils import (
     subtract_source_ids,
     make_relation_chunk_key,
     normalize_source_ids_limit_method,
+    safe_vdb_operation_with_exception,
+    UnionFind,
 )
 from lightrag.types import KnowledgeGraph
 from dotenv import load_dotenv
@@ -592,6 +606,18 @@ class LightRAG:
             embedding_func=self.embedding_func,
         )
 
+        self.raw_entities: BaseKVStorage = self.key_string_value_json_storage_cls(  # type: ignore
+            namespace=NameSpace.KV_STORE_RAW_ENTITIES,
+            workspace=self.workspace,
+            embedding_func=self.embedding_func,
+        )
+
+        self.raw_relations: BaseKVStorage = self.key_string_value_json_storage_cls(  # type: ignore
+            namespace=NameSpace.KV_STORE_RAW_RELATIONS,
+            workspace=self.workspace,
+            embedding_func=self.embedding_func,
+        )
+
         self.entity_chunks: BaseKVStorage = self.key_string_value_json_storage_cls(  # type: ignore
             namespace=NameSpace.KV_STORE_ENTITY_CHUNKS,
             workspace=self.workspace,
@@ -663,6 +689,8 @@ class LightRAG:
                 self.text_chunks,
                 self.full_entities,
                 self.full_relations,
+                self.raw_entities,
+                self.raw_relations,
                 self.entity_chunks,
                 self.relation_chunks,
                 self.entities_vdb,
@@ -687,6 +715,8 @@ class LightRAG:
                 ("text_chunks", self.text_chunks),
                 ("full_entities", self.full_entities),
                 ("full_relations", self.full_relations),
+                ("raw_entities", self.raw_entities),
+                ("raw_relations", self.raw_relations),
                 ("entity_chunks", self.entity_chunks),
                 ("relation_chunks", self.relation_chunks),
                 ("entities_vdb", self.entities_vdb),
@@ -1250,6 +1280,7 @@ class LightRAG:
         Returns:
             str: tracking ID for monitoring processing status
         """
+        verbose = os.getenv("VERBOSE")
         # Generate track_id if not provided
         if track_id is None or track_id.strip() == "":
             track_id = generate_track_id("enqueue")
@@ -1270,6 +1301,7 @@ class LightRAG:
                 )
         else:
             # If no file paths provided, use placeholder
+            logger.warning("No file paths provided, using placeholder 'unknown_source'")
             file_paths = ["unknown_source"] * len(input)
 
         # 1. Validate ids if provided or generate MD5 hash IDs and remove duplicate contents
@@ -1290,6 +1322,7 @@ class LightRAG:
                     unique_contents[cleaned_content] = (id_, path)
 
             # Reconstruct contents with unique content
+            #如果是由RAG-Anything调用的，那么根据每个document parse之后的items hash得到document id
             contents = {
                 id_: {"content": content, "file_path": file_path}
                 for content, (id_, file_path) in unique_contents.items()
@@ -1312,6 +1345,7 @@ class LightRAG:
             }
 
         # 2. Generate document initial status (without content)
+        #根据 doc_id 索引到doc_info
         new_docs: dict[str, Any] = {
             id_: {
                 "status": DocStatus.PENDING,
@@ -1331,6 +1365,7 @@ class LightRAG:
         # Get docs ids
         all_new_doc_ids = set(new_docs.keys())
         # Exclude IDs of documents that are already enqueued
+        # 用于多线程处理的，保证多个线程不会重复处理同一个document
         unique_new_doc_ids = await self.doc_status.filter_keys(all_new_doc_ids)
 
         # Log ignored document IDs (documents that were filtered out because they already exist)
@@ -1347,6 +1382,7 @@ class LightRAG:
                 )
 
         # Filter new_docs to only include documents with unique IDs
+        # 从 new_docs中 filter出 unique_document
         new_docs = {
             doc_id: new_docs[doc_id]
             for doc_id in unique_new_doc_ids
@@ -1369,9 +1405,10 @@ class LightRAG:
         await self.full_docs.upsert(full_docs_data)
         # Persist data to disk immediately
         await self.full_docs.index_done_callback()
-
+        # full_docs 维护的是文档的完整内容
         # Store document status (without content)
-        await self.doc_status.upsert(new_docs)
+        await self.doc_status.upsert(new_docs)\
+        # doc_status 维护的是文档状态
         logger.debug(f"Stored {len(new_docs)} new unique documents")
 
         return track_id
@@ -1686,7 +1723,6 @@ class LightRAG:
                 pipeline_status["cur_batch"] = 0
                 pipeline_status["latest_message"] = log_message
                 pipeline_status["history_messages"].append(log_message)
-
                 # Get first document's file path and total count for job name
                 first_doc_id, first_doc = next(iter(to_process_docs.items()))
                 first_doc_path = first_doc.file_path
@@ -1716,6 +1752,7 @@ class LightRAG:
                     pipeline_status: dict,
                     pipeline_status_lock: asyncio.Lock,
                     semaphore: asyncio.Semaphore,
+                    is_insert: bool = False
                 ) -> None:
                     """Process single document"""
                     # Initialize variables at the start to prevent UnboundLocalError in error handling
@@ -1768,6 +1805,7 @@ class LightRAG:
                                     )
 
                             # Get document content from full_docs
+                            # 从doc_status中的doc_id索引到full_docs中的content
                             content_data = await self.full_docs.get_by_id(doc_id)
                             if not content_data:
                                 raise Exception(
@@ -1776,6 +1814,7 @@ class LightRAG:
                             content = content_data["content"]
 
                             # Call chunking function, supporting both sync and async implementations
+                            chunking_start_time = int(time.time())
                             chunking_result = self.chunking_func(
                                 self.tokenizer,
                                 content,
@@ -1784,6 +1823,7 @@ class LightRAG:
                                 self.chunk_overlap_token_size,
                                 self.chunk_token_size,
                             )
+                            chunking_end_time = int(time.time())
 
                             # If result is awaitable, await to get actual result
                             if inspect.isawaitable(chunking_result):
@@ -1820,6 +1860,7 @@ class LightRAG:
 
                             # Process document in two stages
                             # Stage 1: Process text chunks and docs (parallel execution)
+                            # Stage 1->[update doc_status,insert_vdb_chunk,insert_kv_chunk]
                             doc_status_task = asyncio.create_task(
                                 self.doc_status.upsert(
                                     {
@@ -1838,6 +1879,7 @@ class LightRAG:
                                             "file_path": file_path,
                                             "track_id": status_doc.track_id,  # Preserve existing track_id
                                             "metadata": {
+                                                "chunking_time":chunking_end_time-chunking_start_time,
                                                 "processing_start_time": processing_start_time
                                             },
                                         }
@@ -1869,8 +1911,9 @@ class LightRAG:
                                 )
                             )
                             chunk_results = await entity_relation_task
+                            await self.dump_raw_entities_and_relations(chunk_results,doc_id)
+                            logger.info("Insert raw entities and relationships")
                             file_extraction_stage_ok = True
-
                         except Exception as e:
                             # Check if this is a user cancellation
                             if isinstance(e, PipelineCancelledException):
@@ -1931,6 +1974,7 @@ class LightRAG:
                                         "file_path": file_path,
                                         "track_id": status_doc.track_id,  # Preserve existing track_id
                                         "metadata": {
+                                            "chunking_time":chunking_end_time-chunking_start_time,
                                             "processing_start_time": processing_start_time,
                                             "processing_end_time": processing_end_time,
                                         },
@@ -1951,24 +1995,26 @@ class LightRAG:
                                         )
 
                                 # Use chunk_results from entity_relation_task
-                                await merge_nodes_and_edges(
-                                    chunk_results=chunk_results,  # result collected from entity_relation_task
-                                    knowledge_graph_inst=self.chunk_entity_relation_graph,
-                                    entity_vdb=self.entities_vdb,
-                                    relationships_vdb=self.relationships_vdb,
-                                    global_config=asdict(self),
-                                    full_entities_storage=self.full_entities,
-                                    full_relations_storage=self.full_relations,
-                                    doc_id=doc_id,
-                                    pipeline_status=pipeline_status,
-                                    pipeline_status_lock=pipeline_status_lock,
-                                    llm_response_cache=self.llm_response_cache,
-                                    entity_chunks_storage=self.entity_chunks,
-                                    relation_chunks_storage=self.relation_chunks,
-                                    current_file_number=current_file_number,
-                                    total_files=total_files,
-                                    file_path=file_path,
-                                )
+                                # Stage 3: insert to KG
+                                if is_insert:
+                                    await merge_nodes_and_edges(
+                                        chunk_results=chunk_results,  # result collected from entity_relation_task
+                                        knowledge_graph_inst=self.chunk_entity_relation_graph,
+                                        entity_vdb=self.entities_vdb,
+                                        relationships_vdb=self.relationships_vdb,
+                                        global_config=asdict(self),
+                                        full_entities_storage=self.full_entities,
+                                        full_relations_storage=self.full_relations,
+                                        doc_id=doc_id,
+                                        pipeline_status=pipeline_status,
+                                        pipeline_status_lock=pipeline_status_lock,
+                                        llm_response_cache=self.llm_response_cache,
+                                        entity_chunks_storage=self.entity_chunks,
+                                        relation_chunks_storage=self.relation_chunks,
+                                        current_file_number=current_file_number,
+                                        total_files=total_files,
+                                        file_path=file_path,
+                                    )
 
                                 # Record processing end time
                                 processing_end_time = int(time.time())
@@ -1988,8 +2034,10 @@ class LightRAG:
                                             "file_path": file_path,
                                             "track_id": status_doc.track_id,  # Preserve existing track_id
                                             "metadata": {
+                                                "chunking_time":chunking_end_time-chunking_start_time,
                                                 "processing_start_time": processing_start_time,
                                                 "processing_end_time": processing_end_time,
+                                                "processing_time":processing_end_time-processing_start_time
                                             },
                                         }
                                     }
@@ -2133,6 +2181,338 @@ class LightRAG:
                 pipeline_status["latest_message"] = log_message
                 pipeline_status["history_messages"].append(log_message)
 
+    async def insert_raw_data(
+        self, is_vec:bool = False
+    ):
+        from tqdm import tqdm
+        pipeline_status = await get_namespace_data("pipeline_status")
+        pipeline_status_lock = get_pipeline_status_lock()
+        semaphore = asyncio.Semaphore(self.max_parallel_insert)
+
+        # raw_entities: List[Dict[str, Any]]
+        # raw_relations: List[Dict[str, Any]]  # This is a list of dicts
+
+        # We want to reconstruct results: List[Tuple[Dict[str, Any], Dict[Tuple[str, str], Any]]]
+        # where each result = (raw_entities[i], relations_dict_mapped)
+        # for each raw_relations[i]: Dict[str, Any], each key is str, split with <SEP> into two parts
+        all_docs = await self.doc_status.get_docs_by_status(DocStatus.PROCESSED)
+        pbar = tqdm(total=len(all_docs),
+                bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt}")
+        preprocess_start_time = int(time.time())
+        doc_results = {}
+        for doc_id in all_docs.keys():
+            raw_entities_record = await self.raw_entities.get_by_id(doc_id)
+            raw_relations_record = await self.raw_relations.get_by_id(doc_id)
+            if raw_entities_record is None:
+                raw_entities_list: List[Dict] = []
+                logger.warning(f"No raw entities record found for {doc_id}")
+            else:
+                raw_entities_list: List[Dict] = raw_entities_record.get("metadata", [])
+            cleaned_entities_list: List[Dict] = []
+            for d in raw_entities_list:
+                cleaned_dict = {k: v for k, v in d.items() if k != "nan"}
+                if cleaned_dict:
+                    cleaned_entities_list.append(cleaned_dict)
+
+            if raw_relations_record is None:
+                raw_relations_list: List[Dict] = []
+                logger.warning(f"No raw relations record found for {doc_id}")
+            else:
+                raw_relations_list: List[Dict] = raw_relations_record.get("metadata", [])
+            mapped_chunks_relations:List[Dict[tuple[str, str], Any]] = []
+            SEP = GRAPH_FIELD_SEP
+            for relation in raw_relations_list:
+                mapped_relations: Dict[tuple[str, str], Any] = {}
+                for k, v in relation.items():
+                    if SEP in k:
+                        src, tgt = k.split(SEP, 1)
+                        if src == tgt:
+                            continue
+                        if src == "nan" or tgt == "nan":
+                            continue
+                        mapped_relations[(src, tgt)] = v
+                    else:
+                        # No separator, treat as one key, fallback for safety
+                        mapped_relations[(k, "")] = v
+                        logger.warning(f"No separator found in relation key: {k}")
+                    
+                
+                mapped_chunks_relations.append(mapped_relations)
+
+            chunk_results = list(zip(cleaned_entities_list, mapped_chunks_relations))
+            doc_results[doc_id] = chunk_results
+        preprocess_end_time = int(time.time())
+        print(f"Preprocess time:{preprocess_end_time-preprocess_start_time}")
+        process_start_time = int(time.time())
+        async def process_single_doc(chunk_results,doc_id,doc_path,semaphore,pbar):
+            async with semaphore:
+                start_time = time.time()
+                await merge_nodes_and_edges(
+                    chunk_results=chunk_results,  # result collected from entity_relation_task
+                    knowledge_graph_inst=self.chunk_entity_relation_graph,
+                    entity_vdb=self.entities_vdb,
+                    relationships_vdb=self.relationships_vdb,
+                    global_config=asdict(self),
+                    full_entities_storage=self.full_entities,
+                    full_relations_storage=self.full_relations,
+                    doc_id=doc_id,
+                    pipeline_status=pipeline_status,
+                    pipeline_status_lock=pipeline_status_lock,
+                    entity_chunks_storage=self.entity_chunks,
+                    relation_chunks_storage=self.relation_chunks,
+                    file_path=doc_path,
+                    is_vector=is_vec,
+                )
+                # Record processing end time
+                # Call _insert_done after processing each file
+                process_end_time = time.time()
+                # print(f"process_single_doc time:{process_end_time-start_time:.3f}")
+                pbar.update(1)
+
+        doc_items = list(doc_results.items())
+        tasks = [
+            process_single_doc(chunk_results, doc_id, all_docs[doc_id].file_path, semaphore, pbar)
+            for doc_id, chunk_results in doc_items
+        ]
+        try:
+            await asyncio.gather(*tasks)
+        except Exception as e:
+            logger.error(f"Failed to process batch: {e}")
+            raise e
+        await self._insert_done()
+        process_end_time = int(time.time())
+        print(f"Process time:{process_end_time-process_start_time}")
+        
+        return
+       
+    async def embed_node(self,only_name:bool = False):
+        all_entities:list[dict] = await self.chunk_entity_relation_graph.get_all_nodes()
+        print("entity number:",len(all_entities))
+
+        for entity_data in tqdm(all_entities,desc="embed entity"):
+            entity_name = entity_data.get("id","")
+            if entity_name == "Leeds City Council":
+                print(f"entity_data: {entity_data}")
+            description = entity_data.get("description","")
+            entity_type = entity_data.get("entity_type","")
+            source_id = entity_data.get("source_id","")
+            file_path = entity_data.get("file_path","")
+            data_for_vdb={}
+            if self.entities_vdb is not None:
+                entity_vdb_id = compute_mdhash_id(str(entity_name), prefix="ent-")
+                if only_name:
+                    entity_content = f"{entity_name}"
+                else: 
+                    entity_content = f"{entity_name}\n{description}"
+                data_for_vdb[entity_vdb_id] = {
+                    "entity_name": entity_name,
+                    "entity_type": entity_type,
+                    "content": entity_content,
+                    "source_id": source_id,
+                    "file_path": file_path,
+                }
+                await safe_vdb_operation_with_exception(
+                    operation=lambda payload=data_for_vdb: self.entities_vdb.batch_upsert(payload),
+                    operation_name="entity_upsert",
+                    entity_name=entity_name,
+                    max_retries=3,
+                    retry_delay=0.1,
+                )
+        await self._insert_done()
+
+    # async def embed_node(self, only_name: bool = False):
+    #     all_entities: list[dict] = await self.chunk_entity_relation_graph.get_all_nodes()
+    #     print("entity number:", len(all_entities))
+    #     max_concurrency = int(os.getenv("EMBEDDING_FUNC_MAX_ASYNC", DEFAULT_EMBEDDING_FUNC_MAX_ASYNC))
+    #     semaphore = asyncio.Semaphore(max_concurrency)
+        
+    #     async def process_entity(entity_data):
+    #         async with semaphore:
+    #             entity_name = entity_data.get("id", "")
+    #             description = entity_data.get("description", "")
+    #             entity_type = entity_data.get("entity_type", "")
+    #             source_id = entity_data.get("source_id", "")
+    #             file_path = entity_data.get("file_path", "")
+                
+    #             if self.entities_vdb is not None:
+    #                 entity_vdb_id = compute_mdhash_id(str(entity_name), prefix="ent-")
+    #                 entity_content = f"{entity_name}" if only_name else f"{entity_name}\n{description}"
+    #                 data_for_vdb = {
+    #                     entity_vdb_id: {
+    #                         "entity_name": entity_name,
+    #                         "entity_type": entity_type,
+    #                         "content": entity_content,
+    #                         "source_id": source_id,
+    #                         "file_path": file_path,
+    #                     }
+    #                 }
+    #                 await safe_vdb_operation_with_exception(
+    #                     operation=lambda payload=data_for_vdb: self.entities_vdb.batch_upsert(payload),
+    #                     operation_name="entity_upsert",
+    #                     entity_name=entity_name,
+    #                     max_retries=3,
+    #                     retry_delay=0.1,
+    #                 )
+        
+    #     # 创建所有任务并并发执行
+    #     tasks = [process_entity(entity) for entity in all_entities]
+        
+    #     # 使用 tqdm 显示进度
+    #     for coro in tqdm(asyncio.as_completed(tasks), total=len(tasks), desc="embed entity"):
+    #         await coro
+        
+    #     await self._insert_done()
+
+    async def embed_edge(self,only_name:bool = False):
+        all_relations:list[dict] = await self.chunk_entity_relation_graph.get_all_edges()
+        for relation_data in tqdm(all_relations,desc="embed relation"):
+            src_id,tgt_id = relation_data["source"],relation_data["target"]
+            keywords = relation_data["keywords"]
+            description = relation_data["description"]
+            weight = relation_data["weight"]
+            source_id = relation_data["source_id"]
+            file_path = relation_data["file_path"]
+            # Sort src_id and tgt_id to ensure consistent ordering (smaller string first)
+            if src_id > tgt_id:
+                src_id, tgt_id = tgt_id, src_id
+
+            if self.relationships_vdb is not None:
+                # print("try to insert")
+                rel_vdb_id = compute_mdhash_id(src_id + tgt_id, prefix="rel-")
+                rel_vdb_id_reverse = compute_mdhash_id(tgt_id + src_id, prefix="rel-")
+                # try:
+                #     existing = await self.relationships_vdb.get_by_ids([rel_vdb_id, rel_vdb_id_reverse])
+                #     if any(record is not None for record in existing):
+                #         continue
+                # except Exception as e:
+                #     logger.debug(
+                #         f"Could not check old relationship vector records {rel_vdb_id}, {rel_vdb_id_reverse}: {e}"
+                #     )
+                
+                # if idx % 100 == 0:
+                #     print(f"delete time:{total_delete_time:.3f}, insert time:{total_insert_time:.3f}")
+                if only_name:
+                    rel_content = f"{src_id}\n{tgt_id}"
+                else:
+                    rel_content = f"{keywords}\t{src_id}\n{tgt_id}\n{description}"
+                vdb_data = {
+                    rel_vdb_id: {
+                        "src_id": src_id,
+                        "tgt_id": tgt_id,
+                        "source_id": source_id,
+                        "content": rel_content,
+                        "keywords": keywords,
+                        "description": description,
+                        "weight": weight,
+                        "file_path": file_path,
+                    }
+                }
+                await safe_vdb_operation_with_exception(
+                    operation=lambda payload=vdb_data: self.relationships_vdb.batch_upsert(payload),
+                    operation_name="relationship_upsert",
+                    entity_name=f"{src_id}-{tgt_id}",
+                    max_retries=3,
+                    retry_delay=0.2,
+                )
+            
+        await self._insert_done()
+    
+    async def cluster_based_merge_entities(self,threshold: float = 0.95):
+        from tqdm import tqdm
+        all_vecs = await self.entities_vdb.get_all_vectors()
+        import hdbscan
+        from sklearn.cluster import MiniBatchKMeans
+        import numpy as np
+
+        hashids = list(all_vecs.keys())
+        print("len:",len(hashids))          # index -> hashid
+        n_clusters = int(ceil(len(hashids)**0.66))
+        data = np.stack([all_vecs[h]["vector"] for h in hashids])
+        # clusterer = hdbscan.HDBSCAN(
+        #     min_cluster_size=10,
+        #     min_samples=None,
+        #     metric='euclidean'
+        # )
+        clusterer= MiniBatchKMeans(
+            n_clusters=n_clusters,
+            batch_size=2048,
+            max_iter=40,
+            n_init=1,
+            reassignment_ratio=0.01,
+            random_state=42,
+            verbose=1
+        )
+        print("Clustering...")
+        labels = clusterer.fit_predict(data)
+        print("Cluster done")
+        label2id_dict={}
+        for idx, label in enumerate(labels):
+            if label not in label2id_dict:
+                label2id_dict[label] = []
+            label2id_dict[label].append(hashids[idx])
+        def merge_similar_entities(merged_hash_ids):
+            combinations = list(itertools.combinations(range(len(merged_hash_ids)), 2))
+            uf = UnionFind(len(merged_hash_ids))
+            for combination in combinations:
+                vec1 = all_vecs[merged_hash_ids[combination[0]]]["vector"]
+                vec2 = all_vecs[merged_hash_ids[combination[1]]]["vector"]
+                # 用余弦相似度
+                v1 = np.array(vec1)
+                v2 = np.array(vec2)
+                similarity = np.dot(v1, v2) / (np.linalg.norm(v1) * np.linalg.norm(v2))
+                if similarity > threshold:
+                    a,b = combination[0],combination[1]
+                    uf.union(a,b)
+            
+            merge_dict = {}
+            for idx in range(len(merged_hash_ids)):
+                parent_idx = uf.parent[idx]
+                id = merged_hash_ids[idx]
+                parent_hashid = merged_hash_ids[parent_idx]
+
+                if parent_hashid not in merge_dict:
+                    merge_dict[parent_hashid] = []
+                merge_dict[parent_hashid].append(id)
+            for key in list(merge_dict.keys()):
+                if len(merge_dict[key])<=1 \
+                and merge_dict[key][0] == key:
+                    del merge_dict[key]
+            # pprint.pprint(merge_dict)
+            return merge_dict
+        semaphore = asyncio.Semaphore(1)
+        async def process_single_cluster(ids,semaphore: asyncio.Semaphore):
+            async with semaphore:
+                tasks = []
+                start_time = time.time()
+                merge_dict = merge_similar_entities(ids)
+                compare_end_time = time.time()
+                print(f"Compare time:{compare_end_time - start_time:.3f}")
+                time_list = []
+                for id,merge_ids in merge_dict.items():
+                    if len(merge_ids)<=1:
+                        continue
+                    merge_names = [all_vecs[mid]["entity_name"] for mid in merge_ids]
+                    target_name = all_vecs[id]["entity_name"]
+                    logger.debug(f"Merging {merge_names} into {target_name}")
+                    sub_start_time = time.time()
+                    await self.amerge_entities(merge_names, target_name)
+                    sub_end_time = time.time()
+                    time_list.append(sub_end_time - sub_start_time)
+                end_time = time.time()
+                with open("cluster_time_cost.txt", "w") as f:
+                    f.write(f"Cluster {len(merge_dict)} time cost:{end_time - compare_end_time:.3f}, compare time:{compare_end_time - start_time:.3f}, time list: {time_list}\n")
+                #     tasks.append(asyncio.create_task(self.amerge_entities(merge_names, target_name)))
+                # await asyncio.gather(*tasks)
+                print("Cluster merged done")
+        
+        
+        all_tasks = [asyncio.create_task(process_single_cluster(ids, semaphore))
+                     for label, ids in label2id_dict.items()]
+        for f in tqdm(asyncio.as_completed(all_tasks), total=len(all_tasks), desc="cluster based merge entities"):
+            await f
+        await self._insert_done()
+
+
     async def _process_extract_entities(
         self, chunk: dict[str, Any], pipeline_status=None, pipeline_status_lock=None
     ) -> list:
@@ -2165,6 +2545,8 @@ class LightRAG:
                 self.text_chunks,
                 self.full_entities,
                 self.full_relations,
+                self.raw_entities,
+                self.raw_relations,
                 self.entity_chunks,
                 self.relation_chunks,
                 self.llm_response_cache,
@@ -2184,6 +2566,34 @@ class LightRAG:
             async with pipeline_status_lock:
                 pipeline_status["latest_message"] = log_message
                 pipeline_status["history_messages"].append(log_message)
+
+    async def dump_raw_entities_and_relations(self,results:list,doc_id:str):
+        raw_entities:List[Dict[str,Any]] = [t[0] for t in results]
+        raw_relations:List[Dict[str,Any]] = [
+            {
+                make_relation_chunk_key(k[0],k[1]):v
+                for k,v in t[1].items()
+            }
+            for t in results#t as Tuple[dict(nodes),dict(edges)]
+        ]
+        await self.raw_entities.upsert(
+            {
+                doc_id:
+                {
+                    "metadata":raw_entities
+                }
+            }
+        )
+        await self.raw_relations.upsert(
+            {
+                doc_id:{
+                    "metadata":raw_relations
+                }
+            }
+        )
+        return raw_entities,raw_relations
+
+    
 
     def insert_custom_kg(
         self, custom_kg: dict[str, Any], full_doc_id: str = None
@@ -2328,7 +2738,6 @@ class LightRAG:
                 }
                 all_relationships_data.append(edge_data)
                 update_storage = True
-
             # Insert entities into vector storage with consistent format
             data_for_vdb = {
                 compute_mdhash_id(dp["entity_name"], prefix="ent-"): {
@@ -2350,6 +2759,7 @@ class LightRAG:
                     "tgt_id": dp["tgt_id"],
                     "source_id": dp["source_id"],
                     "content": f"{dp['keywords']}\t{dp['src_id']}\n{dp['tgt_id']}\n{dp['description']}",
+                    #content is embedding object
                     "keywords": dp["keywords"],
                     "description": dp["description"],
                     "weight": dp["weight"],
@@ -3846,8 +4256,8 @@ class LightRAG:
             Dictionary containing the merged entity information
         """
         from lightrag.utils_graph import amerge_entities
-
-        return await amerge_entities(
+        start_time = time.time()
+        result = await amerge_entities(
             self.chunk_entity_relation_graph,
             self.entities_vdb,
             self.relationships_vdb,
@@ -3858,6 +4268,9 @@ class LightRAG:
             self.entity_chunks,
             self.relation_chunks,
         )
+        end_time = time.time()
+        # print(f"Merge entities time: {end_time - start_time}")
+        return result
 
     def merge_entities(
         self,

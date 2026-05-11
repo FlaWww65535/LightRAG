@@ -1,12 +1,16 @@
 from __future__ import annotations
 from functools import partial
+import keyword
 from pathlib import Path
 
 import asyncio
 import json
+from cv2 import phase
 import json_repair
 from typing import Any, AsyncIterator, overload, Literal
 from collections import Counter, defaultdict
+
+from numpy import False_
 
 from lightrag.exceptions import PipelineCancelledException
 from lightrag.utils import (
@@ -64,6 +68,7 @@ from lightrag.constants import (
 )
 from lightrag.kg.shared_storage import get_storage_keyed_lock
 import time
+from typing import List
 from dotenv import load_dotenv
 
 # use the .env that is inside the current folder
@@ -155,6 +160,7 @@ async def _handle_entity_relation_summary(
     seperator: str,
     global_config: dict,
     llm_response_cache: BaseKVStorage | None = None,
+    using_LLM: bool = True,
 ) -> tuple[str, bool]:
     """Handle entity relation description summary using map-reduce approach.
 
@@ -179,7 +185,7 @@ async def _handle_entity_relation_summary(
         return "", False
 
     # If only one description, return it directly (no need for LLM call)
-    if len(description_list) == 1:
+    if len(description_list) >= 1:
         return description_list[0], False
 
     # Get configuration
@@ -445,7 +451,7 @@ async def _handle_single_relationship_extraction(
     ):  # treat "relationship" and "relation" interchangeable
         if len(record_attributes) > 1 and "relation" in record_attributes[0]:
             logger.warning(
-                f"{chunk_key}: LLM output format error; found {len(record_attributes)}/5 fields on REALTION `{record_attributes[1]}`~`{record_attributes[2] if len(record_attributes) > 2 else 'N/A'}`"
+                f"{chunk_key}: LLM output format error; found {len(record_attributes)}/5 fields on RELATION `{record_attributes[1]}`~`{record_attributes[2] if len(record_attributes) > 2 else 'N/A'}`"
             )
             logger.debug(record_attributes)
         return None
@@ -914,7 +920,6 @@ async def _process_extraction_result(
     """
     maybe_nodes = defaultdict(list)
     maybe_edges = defaultdict(list)
-
     if completion_delimiter not in result:
         logger.warning(
             f"{chunk_key}: Complete delimiter can not be found in extraction result"
@@ -1575,8 +1580,7 @@ async def _rebuild_single_relationship(
             pipeline_status["latest_message"] = status_message
             pipeline_status["history_messages"].append(status_message)
 
-
-async def _merge_nodes_then_upsert(
+async def _merge_nodes_then_upsert_simple(
     entity_name: str,
     nodes_data: list[dict],
     knowledge_graph_inst: BaseGraphStorage,
@@ -1588,19 +1592,24 @@ async def _merge_nodes_then_upsert(
     entity_chunks_storage: BaseKVStorage | None = None,
 ):
     """Get existing nodes from knowledge graph use name,if exists, merge data, else create, then upsert."""
+    is_debug = True
     already_entity_types = []
     already_source_ids = []
     already_description = []
     already_file_paths = []
-
+    start_time = time.time()
     # 1. Get existing node data from knowledge graph
+    if is_debug:
+        print(f"entity_name: {entity_name}")
+        print(f"nodes_data: {nodes_data}")
     already_node = await knowledge_graph_inst.get_node(entity_name)
+    if is_debug:
+        print(f"already_node: {already_node}")
     if already_node:
         already_entity_types.append(already_node["entity_type"])
         already_source_ids.extend(already_node["source_id"].split(GRAPH_FIELD_SEP))
         already_file_paths.extend(already_node["file_path"].split(GRAPH_FIELD_SEP))
         already_description.extend(already_node["description"].split(GRAPH_FIELD_SEP))
-
     new_source_ids = [dp["source_id"] for dp in nodes_data if dp.get("source_id")]
 
     existing_full_source_ids = []
@@ -1618,6 +1627,8 @@ async def _merge_nodes_then_upsert(
 
     # 2. Merging new source ids with existing ones
     full_source_ids = merge_source_ids(existing_full_source_ids, new_source_ids)
+    if is_debug:
+        print(f"full_source_ids: {full_source_ids}")
 
     if entity_chunks_storage is not None and full_source_ids:
         await entity_chunks_storage.upsert(
@@ -1656,7 +1667,8 @@ async def _merge_nodes_then_upsert(
         nodes_data = filtered_nodes
     else:  # In FIFO mode, keep all nodes - truncation happens at source_ids level only
         nodes_data = list(nodes_data)
-
+    if is_debug:
+        print(f"Stage 4:nodes_data: {nodes_data}")
     # 5. Check if we need to skip summary due to source_ids limit
     if (
         limit_method == SOURCE_IDS_LIMIT_METHOD_KEEP
@@ -1716,15 +1728,19 @@ async def _merge_nodes_then_upsert(
                 raise PipelineCancelledException("User cancelled during entity summary")
 
     # 8. Get summary description an LLM usage status
-    description, llm_was_used = await _handle_entity_relation_summary(
-        "Entity",
-        entity_name,
-        description_list,
-        GRAPH_FIELD_SEP,
-        global_config,
-        llm_response_cache,
-    )
-
+    llm_start_time = time.time()
+    try:
+        description, llm_was_used = await _handle_entity_relation_summary(
+            "Entity",
+            entity_name,
+            description_list,
+            GRAPH_FIELD_SEP,
+            global_config,
+            llm_response_cache,
+        )
+    except Exception as e:
+        print(f"Error in _handle_entity_relation_summary: {e}")
+    llm_end_time = time.time()
     # 9. Build file_path within MAX_FILE_PATHS
     file_paths_list = []
     seen_paths = set()
@@ -1851,6 +1867,318 @@ async def _merge_nodes_then_upsert(
             max_retries=3,
             retry_delay=0.1,
         )
+    end_time = time.time()
+    llm_cost_time = llm_end_time - llm_start_time
+    # if llm_cost_time > 1.0:
+    #     print(f"LLM cost time:{llm_cost_time}")
+    print(f"merge_node cost time:{end_time-start_time}")
+    return node_data
+
+
+async def _merge_nodes_then_upsert(
+    entity_name: str,
+    nodes_data: list[dict],
+    knowledge_graph_inst: BaseGraphStorage,
+    entity_vdb: BaseVectorStorage | None,
+    global_config: dict,
+    pipeline_status: dict = None,
+    pipeline_status_lock=None,
+    llm_response_cache: BaseKVStorage | None = None,
+    entity_chunks_storage: BaseKVStorage | None = None,
+    is_debug:bool = False
+):
+    """Get existing nodes from knowledge graph use name,if exists, merge data, else create, then upsert."""
+    already_entity_types = []
+    already_source_ids = []
+    already_description = []
+    already_file_paths = []
+    start_time = time.time()
+    # 1. Get existing node data from knowledge graph
+    if is_debug:
+        print("==find debug entity!==")
+        print(f"entity_name: {entity_name}")
+        print(f"nodes_data: {nodes_data}")
+    already_node = await knowledge_graph_inst.get_node(entity_name)
+    if is_debug:
+        print(f"already_node: {already_node}")
+    if already_node:
+        already_entity_types.append(already_node["entity_type"])
+        already_source_ids.extend(already_node["source_id"].split(GRAPH_FIELD_SEP))
+        already_file_paths.extend(already_node["file_path"].split(GRAPH_FIELD_SEP))
+        already_description.extend(already_node["description"].split(GRAPH_FIELD_SEP))
+    new_source_ids = [dp["source_id"] for dp in nodes_data if dp.get("source_id")]
+
+    existing_full_source_ids = []
+    if entity_chunks_storage is not None:
+        stored_chunks = await entity_chunks_storage.get_by_id(entity_name)
+        if stored_chunks and isinstance(stored_chunks, dict):
+            existing_full_source_ids = [
+                chunk_id for chunk_id in stored_chunks.get("chunk_ids", []) if chunk_id
+            ]
+
+    if not existing_full_source_ids:
+        existing_full_source_ids = [
+            chunk_id for chunk_id in already_source_ids if chunk_id
+        ]
+
+    # 2. Merging new source ids with existing ones
+    full_source_ids = merge_source_ids(existing_full_source_ids, new_source_ids)
+    if is_debug:
+        print(f"full_source_ids: {full_source_ids}")
+
+    if entity_chunks_storage is not None and full_source_ids:
+        await entity_chunks_storage.upsert(
+            {
+                entity_name: {
+                    "chunk_ids": full_source_ids,
+                    "count": len(full_source_ids),
+                }
+            }
+        )
+
+    # 3. Finalize source_id by applying source ids limit
+    limit_method = global_config.get("source_ids_limit_method")
+    max_source_limit = global_config.get("max_source_ids_per_entity")
+    source_ids = apply_source_ids_limit(
+        full_source_ids,
+        max_source_limit,
+        limit_method,
+        identifier=f"`{entity_name}`",
+    )
+
+    # 4. Only keep nodes not filter by apply_source_ids_limit if limit_method is KEEP
+    if limit_method == SOURCE_IDS_LIMIT_METHOD_KEEP:
+        allowed_source_ids = set(source_ids)
+        filtered_nodes = []
+        for dp in nodes_data:
+            source_id = dp.get("source_id")
+            # Skip descriptions sourced from chunks dropped by the limitation cap
+            if (
+                source_id
+                and source_id not in allowed_source_ids
+                and source_id not in existing_full_source_ids
+            ):
+                continue
+            filtered_nodes.append(dp)
+        nodes_data = filtered_nodes
+    else:  # In FIFO mode, keep all nodes - truncation happens at source_ids level only
+        nodes_data = list(nodes_data)
+    if is_debug:
+        print(f"Stage 4:nodes_data: {nodes_data}")
+    # 5. Check if we need to skip summary due to source_ids limit
+    if (
+        limit_method == SOURCE_IDS_LIMIT_METHOD_KEEP
+        and len(existing_full_source_ids) >= max_source_limit
+        and not nodes_data
+    ):
+        if already_node:
+            logger.info(
+                f"Skipped `{entity_name}`: KEEP old chunks {already_source_ids}/{len(full_source_ids)}"
+            )
+            existing_node_data = dict(already_node)
+            return existing_node_data
+        else:
+            logger.error(f"Internal Error: already_node missing for `{entity_name}`")
+            raise ValueError(
+                f"Internal Error: already_node missing for `{entity_name}`"
+            )
+
+    # 6.1 Finalize source_id
+    source_id = GRAPH_FIELD_SEP.join(source_ids)
+
+    # 6.2 Finalize entity type by highest count
+    entity_type = sorted(
+        Counter(
+            [dp["entity_type"] for dp in nodes_data] + already_entity_types
+        ).items(),
+        key=lambda x: x[1],
+        reverse=True,
+    )[0][0]
+    if is_debug:
+        print(f"entity_type: {entity_type}")
+        print("Stage 7")
+    # 7. Deduplicate nodes by description, keeping first occurrence in the same document
+    unique_nodes = {}
+    for dp in nodes_data:
+        desc = dp.get("description")
+        if not desc:
+            continue
+        if desc not in unique_nodes:
+            unique_nodes[desc] = dp
+
+    # Sort description by timestamp, then by description length when timestamps are the same
+    sorted_nodes = sorted(
+        unique_nodes.values(),
+        key=lambda x: (x.get("timestamp", 0), -len(x.get("description", ""))),
+    )
+    sorted_descriptions = [dp["description"] for dp in sorted_nodes]
+
+    # Combine already_description with sorted new sorted descriptions
+    description_list = already_description + sorted_descriptions
+    if not description_list:
+        logger.debug(f"Entity {entity_name} has no description")
+        description_list = ["None"]
+
+    # Check for cancellation before LLM summary
+    if pipeline_status is not None and pipeline_status_lock is not None:
+        async with pipeline_status_lock:
+            if pipeline_status.get("cancellation_requested", False):
+                raise PipelineCancelledException("User cancelled during entity summary")
+    if is_debug:
+        print("Stage 8")
+    # 8. Get summary description an LLM usage status
+    llm_start_time = time.time()
+    try:
+        description, llm_was_used = await _handle_entity_relation_summary(
+            "Entity",
+            entity_name,
+            description_list,
+            GRAPH_FIELD_SEP,
+            global_config,
+            llm_response_cache,
+        )
+    except Exception as e:
+        print(f"Error in _handle_entity_relation_summary: {e}")
+    llm_end_time = time.time()
+    if is_debug:
+        print("Stage 9")
+    # 9. Build file_path within MAX_FILE_PATHS
+    file_paths_list = []
+    seen_paths = set()
+    has_placeholder = False  # Indicating file_path has been truncated before
+
+    max_file_paths = global_config.get("max_file_paths", DEFAULT_MAX_FILE_PATHS)
+    file_path_placeholder = global_config.get(
+        "file_path_more_placeholder", DEFAULT_FILE_PATH_MORE_PLACEHOLDER
+    )
+    # Collect from already_file_paths, excluding placeholder
+    for fp in already_file_paths:
+        if fp and fp.startswith(f"...{file_path_placeholder}"):  # Skip placeholders
+            has_placeholder = True
+            continue
+        if fp and fp not in seen_paths:
+            file_paths_list.append(fp)
+            seen_paths.add(fp)
+
+    # Collect from new data
+    for dp in nodes_data:
+        file_path_item = dp.get("file_path")
+        if file_path_item and file_path_item not in seen_paths:
+            file_paths_list.append(file_path_item)
+            seen_paths.add(file_path_item)
+
+    # Apply count limit
+    if len(file_paths_list) > max_file_paths:
+        limit_method = global_config.get(
+            "source_ids_limit_method", SOURCE_IDS_LIMIT_METHOD_KEEP
+        )
+        file_path_placeholder = global_config.get(
+            "file_path_more_placeholder", DEFAULT_FILE_PATH_MORE_PLACEHOLDER
+        )
+        # Add + sign to indicate actual file count is higher
+        original_count_str = (
+            f"{len(file_paths_list)}+" if has_placeholder else str(len(file_paths_list))
+        )
+
+        if limit_method == SOURCE_IDS_LIMIT_METHOD_FIFO:
+            # FIFO: keep tail (newest), discard head
+            file_paths_list = file_paths_list[-max_file_paths:]
+            file_paths_list.append(f"...{file_path_placeholder}...(FIFO)")
+        else:
+            # KEEP: keep head (earliest), discard tail
+            file_paths_list = file_paths_list[:max_file_paths]
+            file_paths_list.append(f"...{file_path_placeholder}...(KEEP Old)")
+
+        logger.info(
+            f"Limit file_path for entity `{entity_name}`: file_path {original_count_str} -> {max_file_paths} ({limit_method})"
+        )
+    # Finalize file_path
+    file_path = GRAPH_FIELD_SEP.join(file_paths_list)
+    if is_debug:
+        print("Stage 10")
+        print(f"final file path len:{len(file_path)}")
+        print(f"\n==final file path:{file_path}")
+    # 10.Log based on actual LLM usage
+    num_fragment = len(description_list)
+    already_fragment = len(already_description)
+    if llm_was_used:
+        status_message = f"LLMmrg: `{entity_name}` | {already_fragment}+{num_fragment - already_fragment}"
+    else:
+        status_message = f"Merged: `{entity_name}` | {already_fragment}+{num_fragment - already_fragment}"
+
+    truncation_info = truncation_info_log = ""
+    if len(source_ids) < len(full_source_ids):
+        # Add truncation info from apply_source_ids_limit if truncation occurred
+        truncation_info_log = f"{limit_method} {len(source_ids)}/{len(full_source_ids)}"
+        if limit_method == SOURCE_IDS_LIMIT_METHOD_FIFO:
+            truncation_info = truncation_info_log
+        else:
+            truncation_info = "KEEP Old"
+
+    deduplicated_num = already_fragment + len(nodes_data) - num_fragment
+    dd_message = ""
+    if deduplicated_num > 0:
+        # Duplicated description detected across multiple trucks for the same entity
+        dd_message = f"dd {deduplicated_num}"
+
+    if dd_message or truncation_info_log:
+        status_message += (
+            f" ({', '.join(filter(None, [truncation_info_log, dd_message]))})"
+        )
+
+    # Add message to pipeline satus when merge happens
+    if already_fragment > 0 or llm_was_used:
+        logger.info(status_message)
+        if pipeline_status is not None and pipeline_status_lock is not None:
+            async with pipeline_status_lock:
+                pipeline_status["latest_message"] = status_message
+                pipeline_status["history_messages"].append(status_message)
+    else:
+        logger.debug(status_message)
+
+    # 11. Update both graph and vector db
+    node_data = dict(
+        entity_id=entity_name,
+        entity_type=entity_type,
+        description=description,
+        source_id=source_id,
+        file_path=file_path,
+        created_at=int(time.time()),
+        truncate=truncation_info,
+    )
+    await knowledge_graph_inst.upsert_node(
+        entity_name,
+        node_data=node_data,
+    )
+    node_data["entity_name"] = entity_name
+    updated_node = await knowledge_graph_inst.get_node(entity_name)
+    if is_debug:
+        print(f"updated_node: {updated_node}")
+    if entity_vdb is not None:
+        entity_vdb_id = compute_mdhash_id(str(entity_name), prefix="ent-")
+        entity_content = f"{entity_name}\n{description}"
+        data_for_vdb = {
+            entity_vdb_id: {
+                "entity_name": entity_name,
+                "entity_type": entity_type,
+                "content": entity_content,
+                "source_id": source_id,
+                "file_path": file_path,
+            }
+        }
+        await safe_vdb_operation_with_exception(
+            operation=lambda payload=data_for_vdb: entity_vdb.upsert(payload),
+            operation_name="entity_upsert",
+            entity_name=entity_name,
+            max_retries=3,
+            retry_delay=0.1,
+        )
+    end_time = time.time()
+    llm_cost_time = llm_end_time - llm_start_time
+    # if llm_cost_time > 1.0:
+    #     print(f"LLM cost time:{llm_cost_time}")
+    if is_debug:
+        print(f"merge_node cost time:{end_time-start_time}")
     return node_data
 
 
@@ -1868,18 +2196,25 @@ async def _merge_edges_then_upsert(
     added_entities: list = None,  # New parameter to track entities added during edge processing
     relation_chunks_storage: BaseKVStorage | None = None,
     entity_chunks_storage: BaseKVStorage | None = None,
+    is_debug:bool = False,
 ):
+    start_time = time.time()
     if src_id == tgt_id:
         return None
-
+    if is_debug:
+        print("==find debug edge!==")
+        print(f"src_id: {src_id}")
+        print(f"tgt_id: {tgt_id}")
+        print(f"edges_data: {edges_data}")
     already_edge = None
     already_weights = []
     already_source_ids = []
     already_description = []
     already_keywords = []
     already_file_paths = []
-
+    stage_time = []
     # 1. Get existing edge data from graph storage
+    stage_time.append(time.time())
     if await knowledge_graph_inst.has_edge(src_id, tgt_id):
         already_edge = await knowledge_graph_inst.get_edge(src_id, tgt_id)
         # Handle the case where get_edge returns None or missing fields
@@ -1928,7 +2263,7 @@ async def _merge_edges_then_upsert(
         existing_full_source_ids = [
             chunk_id for chunk_id in already_source_ids if chunk_id
         ]
-
+    stage_time.append(time.time())
     # 2. Merge new source ids with existing ones
     full_source_ids = merge_source_ids(existing_full_source_ids, new_source_ids)
 
@@ -1941,7 +2276,7 @@ async def _merge_edges_then_upsert(
                 }
             }
         )
-
+    stage_time.append(time.time())
     # 3. Finalize source_id by applying source ids limit
     limit_method = global_config.get("source_ids_limit_method")
     max_source_limit = global_config.get("max_source_ids_per_relation")
@@ -1954,7 +2289,7 @@ async def _merge_edges_then_upsert(
     limit_method = (
         global_config.get("source_ids_limit_method") or SOURCE_IDS_LIMIT_METHOD_KEEP
     )
-
+    stage_time.append(time.time())
     # 4. Only keep edges with source_id in the final source_ids list if in KEEP mode
     if limit_method == SOURCE_IDS_LIMIT_METHOD_KEEP:
         allowed_source_ids = set(source_ids)
@@ -1972,7 +2307,7 @@ async def _merge_edges_then_upsert(
         edges_data = filtered_edges
     else:  # In FIFO mode, keep all edges - truncation happens at source_ids level only
         edges_data = list(edges_data)
-
+    stage_time.append(time.time())
     # 5. Check if we need to skip summary due to source_ids limit
     if (
         limit_method == SOURCE_IDS_LIMIT_METHOD_KEEP
@@ -1993,6 +2328,7 @@ async def _merge_edges_then_upsert(
                 f"Internal Error: already_node missing for `{src_id}`~`{tgt_id}`"
             )
 
+    stage_time.append(time.time())
     # 6.1 Finalize source_id
     source_id = GRAPH_FIELD_SEP.join(source_ids)
 
@@ -2014,6 +2350,7 @@ async def _merge_edges_then_upsert(
     # Join all unique keywords with commas
     keywords = ",".join(sorted(all_keywords))
 
+    stage_time.append(time.time())
     # 7. Deduplicate by description, keeping first occurrence in the same document
     unique_edges = {}
     for dp in edges_data:
@@ -2044,7 +2381,9 @@ async def _merge_edges_then_upsert(
                     "User cancelled during relation summary"
                 )
 
+    stage_time.append(time.time())
     # 8. Get summary description an LLM usage status
+    llm_start_time = time.time()
     description, llm_was_used = await _handle_entity_relation_summary(
         "Relation",
         f"({src_id}, {tgt_id})",
@@ -2053,7 +2392,7 @@ async def _merge_edges_then_upsert(
         global_config,
         llm_response_cache,
     )
-
+    llm_end_time = time.time()
     # 9. Build file_path within MAX_FILE_PATHS limit
     file_paths_list = []
     seen_paths = set()
@@ -2112,6 +2451,7 @@ async def _merge_edges_then_upsert(
     # Finalize file_path
     file_path = GRAPH_FIELD_SEP.join(file_paths_list)
 
+    stage_time.append(time.time())
     # 10. Log based on actual LLM usage
     num_fragment = len(description_list)
     already_fragment = len(already_description)
@@ -2150,12 +2490,15 @@ async def _merge_edges_then_upsert(
     else:
         logger.debug(status_message)
 
+    stage_time.append(time.time())
     # 11. Update both graph and vector db
     for need_insert_id in [src_id, tgt_id]:
         # Optimization: Use get_node instead of has_node + get_node
         existing_node = await knowledge_graph_inst.get_node(need_insert_id)
 
         if existing_node is None:
+            if is_debug:
+                print(f"Node {need_insert_id} doesn't exist, create new node")
             # Node doesn't exist - create new node
             node_created_at = int(time.time())
             node_data = {
@@ -2214,6 +2557,8 @@ async def _merge_edges_then_upsert(
                 }
                 added_entities.append(entity_data)
         else:
+            if is_debug:
+                print(f"Node {need_insert_id} exists, update its source_ids by merging with new source_ids")
             # Node exists - update its source_ids by merging with new source_ids
             updated = False  # Track if any update occurred
 
@@ -2272,12 +2617,34 @@ async def _merge_edges_then_upsert(
 
             # 5. Update graph database and vector database with limited source_ids (conditional)
             limited_source_id_str = GRAPH_FIELD_SEP.join(limited_source_ids)
-
+            
+            already_file_paths = []
+            already_node = await knowledge_graph_inst.get_node(need_insert_id)
+            if already_node:
+                already_file_paths.extend(already_node["file_path"].split(GRAPH_FIELD_SEP))
+            
+            file_paths_list = []
+            seen_paths = set()
+            for fp in already_file_paths:
+                if fp and fp.startswith(f"...{file_path_placeholder}"):  # Skip placeholders
+                    has_placeholder = True
+                    continue
+                if fp and fp not in seen_paths:
+                    file_paths_list.append(fp)
+                    seen_paths.add(fp)
+            for dp in edges_data:
+                file_path_item = dp.get("file_path")
+                if file_path_item and file_path_item not in seen_paths:
+                    file_paths_list.append(file_path_item)
+                    seen_paths.add(file_path_item)
+            file_path = GRAPH_FIELD_SEP.join(file_paths_list)
+            #TODO: Truncate file_path to MAX_FILE_PATHS limit
             if limited_source_id_str != existing_node.get("source_id", ""):
                 updated = True
                 updated_node_data = {
                     **existing_node,
                     "source_id": limited_source_id_str,
+                    "file_path": file_path,
                 }
                 await knowledge_graph_inst.upsert_node(
                     need_insert_id, node_data=updated_node_data
@@ -2317,7 +2684,10 @@ async def _merge_edges_then_upsert(
                         pipeline_status["latest_message"] = status_message
                         pipeline_status["history_messages"].append(status_message)
 
+    stage_time.append(time.time())
     edge_created_at = int(time.time())
+    if is_debug:
+        print("graph insert start")
     await knowledge_graph_inst.upsert_edge(
         src_id,
         tgt_id,
@@ -2331,7 +2701,15 @@ async def _merge_edges_then_upsert(
             truncate=truncation_info,
         ),
     )
-
+    if is_debug:
+        print("Stage 11 end, updated edge:")
+        updated_edge = await knowledge_graph_inst.get_edge(src_id, tgt_id)
+        print(f"updated_edge{[src_id,tgt_id]}: {updated_edge}")
+        for need_insert_id in [src_id, tgt_id]:
+            updated_node = await knowledge_graph_inst.get_node(need_insert_id)
+            if is_debug:
+                print(f"updated_node{need_insert_id}: {updated_node}")
+        print("graph insert start")
     edge_data = dict(
         src_id=src_id,
         tgt_id=tgt_id,
@@ -2347,16 +2725,17 @@ async def _merge_edges_then_upsert(
     # Sort src_id and tgt_id to ensure consistent ordering (smaller string first)
     if src_id > tgt_id:
         src_id, tgt_id = tgt_id, src_id
-
     if relationships_vdb is not None:
         rel_vdb_id = compute_mdhash_id(src_id + tgt_id, prefix="rel-")
         rel_vdb_id_reverse = compute_mdhash_id(tgt_id + src_id, prefix="rel-")
+        delete_start_time = time.time()
         try:
             await relationships_vdb.delete([rel_vdb_id, rel_vdb_id_reverse])
         except Exception as e:
             logger.debug(
                 f"Could not delete old relationship vector records {rel_vdb_id}, {rel_vdb_id_reverse}: {e}"
             )
+        delete_end_time = time.time()
         rel_content = f"{keywords}\t{src_id}\n{tgt_id}\n{description}"
         vdb_data = {
             rel_vdb_id: {
@@ -2370,6 +2749,8 @@ async def _merge_edges_then_upsert(
                 "file_path": file_path,
             }
         }
+        insert_start_time = time.time()
+
         await safe_vdb_operation_with_exception(
             operation=lambda payload=vdb_data: relationships_vdb.upsert(payload),
             operation_name="relationship_upsert",
@@ -2377,7 +2758,16 @@ async def _merge_edges_then_upsert(
             max_retries=3,
             retry_delay=0.2,
         )
-
+    stage_time.append(time.time())
+    end_time = time.time()
+    cost_time = end_time - start_time
+    # if cost_time > 1.0:
+    #     print(f"merge_edges cost time:{cost_time}")
+    #     import pprint
+    #     stage_diff = [stage_time[i+1] - stage_time[i] for i in range(len(stage_time)-1)]
+    #     print(f"stage_diff:")
+    #     pprint.pprint(stage_diff)
+    #     print("LLM cost time:",llm_end_time-llm_start_time)
     return edge_data
 
 
@@ -2398,8 +2788,11 @@ async def merge_nodes_and_edges(
     current_file_number: int = 0,
     total_files: int = 0,
     file_path: str = "unknown_source",
+    is_vector:bool = True,
 ) -> None:
-    """Two-phase merge: process all entities first, then all relationships
+    """
+    Merge maybe_nodes and maybe_edges from single file
+    Two-phase merge: process all entities first, then all relationships
 
     This approach ensures data consistency by:
     1. Phase 1: Process all entities concurrently
@@ -2425,6 +2818,10 @@ async def merge_nodes_and_edges(
         file_path: File path for logging
     """
 
+    is_debug = False
+    if not is_vector:
+        entity_vdb = None
+        relationships_vdb = None
     # Check for cancellation at the start of merge
     if pipeline_status is not None and pipeline_status_lock is not None:
         async with pipeline_status_lock:
@@ -2456,9 +2853,13 @@ async def merge_nodes_and_edges(
 
     # Get max async tasks limit from global_config for semaphore control
     graph_max_async = global_config.get("llm_model_max_async", 4) * 2
+    if is_debug:
+        graph_max_async = 1
+        logger.debug(f"merge_nodes_and_edges for doc:{doc_id}")
     semaphore = asyncio.Semaphore(graph_max_async)
-
+    
     # ===== Phase 1: Process all entities concurrently =====
+    phase_1_start_time = time.time()
     log_message = f"Phase 1: Processing {total_entities_count} entities from {doc_id} (async: {graph_max_async})"
     logger.info(log_message)
     async with pipeline_status_lock:
@@ -2482,6 +2883,12 @@ async def merge_nodes_and_edges(
             ):
                 try:
                     logger.debug(f"Processing entity {entity_name}")
+                    # if "n4n0SJI_Primary Academy Pupils with English as an Additional Language (EAL)-Jan16.csv" in file_path\
+                    #     and "Bolton Brow Primary Academy" in entity_name:
+                    if False:
+                        merge_is_debug = True
+                    else:
+                        merge_is_debug = False
                     entity_data = await _merge_nodes_then_upsert(
                         entity_name,
                         entities,
@@ -2492,13 +2899,16 @@ async def merge_nodes_and_edges(
                         pipeline_status_lock,
                         llm_response_cache,
                         entity_chunks_storage,
+                        merge_is_debug,
                     )
 
                     return entity_data
 
                 except Exception as e:
+                    import traceback
                     error_msg = f"Error processing entity `{entity_name}`: {e}"
                     logger.error(error_msg)
+                    logger.error(traceback.format_exc())
 
                     # Try to update pipeline status, but don't let status update failure affect main exception
                     try:
@@ -2532,7 +2942,8 @@ async def merge_nodes_and_edges(
         done, pending = await asyncio.wait(
             entity_tasks, return_when=asyncio.FIRST_EXCEPTION
         )
-
+        if is_debug:
+            print("all entity tasks gathered")
         first_exception = None
         processed_entities = []
 
@@ -2558,8 +2969,11 @@ async def merge_nodes_and_edges(
 
         if first_exception is not None:
             raise first_exception
-
+    phase_1_end_time = time.time()
+    if is_debug:
+        print(f"Phase 1 time:{phase_1_end_time-phase_1_start_time:.3f}")
     # ===== Phase 2: Process all relationships concurrently =====
+    phase_2_start_time = time.time()
     log_message = f"Phase 2: Processing {total_relations_count} relations from {doc_id} (async: {graph_max_async})"
     logger.info(log_message)
     async with pipeline_status_lock:
@@ -2567,7 +2981,12 @@ async def merge_nodes_and_edges(
         pipeline_status["history_messages"].append(log_message)
 
     async def _locked_process_edges(edge_key, edges):
+        if is_debug:
+            print(f">>> EDGE START: {edge_key}")  # 添加这行
+
         async with semaphore:
+            if is_debug:
+                print(f">>> EDGE GOT SEMAPHORE: {edge_key}")  # 添加这行
             # Check for cancellation before processing edges
             if pipeline_status is not None and pipeline_status_lock is not None:
                 async with pipeline_status_lock:
@@ -2585,10 +3004,18 @@ async def merge_nodes_and_edges(
                 namespace=namespace,
                 enable_logging=False,
             ):
+                if is_debug:
+                    print(f">>> EDGE GOT LOCK: {edge_key}")  # 添加这行
+                    logger.debug(f">>> EDGE GOT LOCK: {edge_key}")  # 添加这行
                 try:
                     added_entities = []  # Track entities added during edge processing
-
-                    logger.debug(f"Processing relation {sorted_edge_key}")
+                    logger.debug(f"Processing relation {sorted_edge_key}")  # 添加这行
+                    merge_edge_start_time = time.time()
+                    if "xIksf3q_August2015.csv" in file_path\
+                    and any("Leeds City Council" == s for s in edge_key):
+                        merge_is_debug = True
+                    else:
+                        merge_is_debug = False
                     edge_data = await _merge_edges_then_upsert(
                         edge_key[0],
                         edge_key[1],
@@ -2603,11 +3030,14 @@ async def merge_nodes_and_edges(
                         added_entities,  # Pass list to collect added entities
                         relation_chunks_storage,
                         entity_chunks_storage,  # Add entity_chunks_storage parameter
+                        merge_is_debug,
                     )
-
+                    merge_edge_end_time = time.time()
+                    # if is_debug:
+                    #     print(f"merge_edge time:{merge_edge_end_time-merge_edge_start_time:.3f}")
                     if edge_data is None:
                         return None, []
-
+                    logger.debug(f">>> EDGE RELEASE KEY: {edge_key}")  # 添加这行
                     return edge_data, added_entities
 
                 except Exception as e:
@@ -2633,9 +3063,9 @@ async def merge_nodes_and_edges(
                         e, f"{sorted_edge_key}"
                     )
                     raise prefixed_exception from e
-
     # Create relationship processing tasks
     edge_tasks = []
+    
     for edge_key, edges in all_edges.items():
         task = asyncio.create_task(_locked_process_edges(edge_key, edges))
         edge_tasks.append(task)
@@ -2648,7 +3078,8 @@ async def merge_nodes_and_edges(
         done, pending = await asyncio.wait(
             edge_tasks, return_when=asyncio.FIRST_EXCEPTION
         )
-
+        if is_debug:
+            print("all edge tasks gathered")
         first_exception = None
 
         for task in done:
@@ -2678,8 +3109,11 @@ async def merge_nodes_and_edges(
 
         if first_exception is not None:
             raise first_exception
-
+    phase_2_end_time = time.time()
+    if is_debug:
+        print(f"Phase 2 time:{phase_2_end_time-phase_2_start_time:.3f}")
     # ===== Phase 3: Update full_entities and full_relations storage =====
+    phase_3_start_time = time.time()
     if full_entities_storage and full_relations_storage and doc_id:
         try:
             # Merge all entities: original entities + entities added during edge processing
@@ -2743,7 +3177,12 @@ async def merge_nodes_and_edges(
                 f"Failed to update entity-relation index for document {doc_id}: {e}"
             )
             # Don't raise exception to avoid affecting main flow
+    phase_3_end_time = time.time()
+    total_time = phase_3_end_time - phase_1_start_time
+    if is_debug:
+        print(f"Phase 3 time:{phase_3_end_time-phase_3_start_time:.3f}")
 
+        print(f"Total time:{total_time:.3f}")
     log_message = f"Completed merging: {len(processed_entities)} entities, {len(all_added_entities)} extra entities, {len(processed_edges)} relations"
     logger.info(log_message)
     async with pipeline_status_lock:
@@ -3047,7 +3486,6 @@ async def kg_query(
         use_model_func = global_config["llm_model_func"]
         # Apply higher priority (5) to query relation LLM function
         use_model_func = partial(use_model_func, _priority=5)
-
     hl_keywords, ll_keywords = await get_keywords_from_query(
         query, query_param, global_config, hashing_kv
     )
@@ -3073,8 +3511,8 @@ async def kg_query(
     # Build query context (unified interface)
     context_result = await _build_query_context(
         query,
-        ll_keywords_str,
-        hl_keywords_str,
+        ll_keywords,
+        hl_keywords,
         knowledge_graph_inst,
         entities_vdb,
         relationships_vdb,
@@ -3309,7 +3747,6 @@ async def extract_keywords_only(
         logger.error(f"JSON parsing error: {e}")
         logger.error(f"LLM respond: {result}")
         return [], []
-
     hl_keywords = keywords_data.get("high_level_keywords", [])
     ll_keywords = keywords_data.get("low_level_keywords", [])
 
@@ -3406,8 +3843,8 @@ async def _get_vector_context(
 
 async def _perform_kg_search(
     query: str,
-    ll_keywords: str,
-    hl_keywords: str,
+    ll_keywords: str|List[str],
+    hl_keywords: str|List[str],
     knowledge_graph_inst: BaseGraphStorage,
     entities_vdb: BaseVectorStorage,
     relationships_vdb: BaseVectorStorage,
@@ -3452,37 +3889,53 @@ async def _perform_kg_search(
                 query_embedding = None
 
     # Handle local and global modes
+    if isinstance(ll_keywords, str):
+        ll_keywords = [ll_keywords]
+    if isinstance(hl_keywords,str):
+        hl_keywords = [hl_keywords]
     if query_param.mode == "local" and len(ll_keywords) > 0:
-        local_entities, local_relations = await _get_node_data(
-            ll_keywords,
-            knowledge_graph_inst,
-            entities_vdb,
-            query_param,
-        )
-
-    elif query_param.mode == "global" and len(hl_keywords) > 0:
-        global_relations, global_entities = await _get_edge_data(
-            hl_keywords,
-            knowledge_graph_inst,
-            relationships_vdb,
-            query_param,
-        )
-
-    else:  # hybrid or mix mode
-        if len(ll_keywords) > 0:
-            local_entities, local_relations = await _get_node_data(
-                ll_keywords,
+        for ll_keyword in ll_keywords:
+            entities, relations = await _get_node_data(
+                ll_keyword,
                 knowledge_graph_inst,
                 entities_vdb,
                 query_param,
             )
-        if len(hl_keywords) > 0:
-            global_relations, global_entities = await _get_edge_data(
-                hl_keywords,
+            local_entities.extend(entities)
+            local_relations.extend(relations)
+
+    elif query_param.mode == "global" and len(hl_keywords) > 0:
+        for hl_keyword in hl_keywords:
+            relations, entities = await _get_edge_data(
+                hl_keyword,
                 knowledge_graph_inst,
                 relationships_vdb,
                 query_param,
             )
+            global_relations.extend(relations)
+            global_entities.extend(entities)
+
+    else:  # hybrid or mix mode
+        if len(ll_keywords) > 0:
+            for ll_keyword in ll_keywords:
+                local_entities, local_relations = await _get_node_data(
+                    ll_keyword,
+                    knowledge_graph_inst,
+                    entities_vdb,
+                    query_param,
+                )
+                local_entities.extend(entities)
+                local_relations.extend(relations)
+        if len(hl_keywords) > 0:
+            for hl_keyword in hl_keywords:
+                global_relations, global_entities = await _get_edge_data(
+                    hl_keyword,
+                    knowledge_graph_inst,
+                    relationships_vdb,
+                    query_param,
+                )
+                global_relations.extend(relations)
+                global_entities.extend(entities)
 
         # Get vector chunks for mix mode
         if query_param.mode == "mix" and chunks_vdb:
@@ -4031,8 +4484,8 @@ async def _build_context_str(
 # Now let's update the old _build_query_context to use the new architecture
 async def _build_query_context(
     query: str,
-    ll_keywords: str,
-    hl_keywords: str,
+    ll_keywords: str|List[str],
+    hl_keywords: str|List[str],
     knowledge_graph_inst: BaseGraphStorage,
     entities_vdb: BaseVectorStorage,
     relationships_vdb: BaseVectorStorage,
@@ -4063,6 +4516,8 @@ async def _build_query_context(
         query_param,
         chunks_vdb,
     )
+    if query_param.only_need_context and not query_param.only_need_prompt:
+        return QueryContextResult(context="",raw_data=search_result)
 
     if not search_result["final_entities"] and not search_result["final_relations"]:
         if query_param.mode != "mix":
@@ -4167,6 +4622,7 @@ async def _get_node_data(
 
     # Extract all entity IDs from your results list
     node_ids = [r["entity_name"] for r in results]
+    node_scores = [r["distance"] for r in results]
 
     # Call the batch node retrieval and degree functions concurrently.
     nodes_dict, degrees_dict = await asyncio.gather(
@@ -4187,8 +4643,9 @@ async def _get_node_data(
             "entity_name": k["entity_name"],
             "rank": d,
             "created_at": k.get("created_at"),
+            "score": s,
         }
-        for k, n, d in zip(results, node_datas, node_degrees)
+        for k, n, d, s in zip(results, node_datas, node_degrees, node_scores)
         if n is not None
     ]
 

@@ -225,6 +225,13 @@ async def openai_complete_if_cache(
     verbose_debug(f"System prompt: {system_prompt}")
     verbose_debug(f"Query: {prompt}")
     logger.debug("===== Sending Query to LLM =====")
+    import inspect
+
+    def print_call_stack():
+        stack = inspect.stack()
+        for frame in stack:
+            print(frame.function)
+    # print_call_stack()
 
     messages = kwargs.pop("messages", messages)
 
@@ -244,6 +251,8 @@ async def openai_complete_if_cache(
             response = await openai_async_client.chat.completions.create(
                 model=model, messages=messages, **kwargs
             )
+        
+        logger.debug("===== Get Resonse from LLM =====")
     except APIConnectionError as e:
         logger.error(f"OpenAI API Connection Error: {e}")
         await openai_async_client.close()  # Ensure client is closed
