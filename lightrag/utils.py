@@ -1198,11 +1198,15 @@ def wrap_embedding_func_with_attrs(**kwargs):
 
 
 def load_json(file_name):
+
     if not os.path.exists(file_name):
         return None
-    with open(file_name, encoding="utf-8-sig") as f:
-        return json.load(f)
-
+    try:
+        with open(file_name, encoding="utf-8-sig") as f:
+            return json.load(f)
+    except Exception as e:
+        logger.error(f"error loading json {file_name}: {e}")
+        return None
 
 def _sanitize_string_for_json(text: str) -> str:
     """Remove characters that cannot be encoded in UTF-8 for JSON serialization.
@@ -3402,3 +3406,23 @@ def generate_reference_list_from_chunks(
         reference_list.append({"reference_id": str(i + 1), "file_path": file_path})
 
     return reference_list, updated_chunks
+class UnionFind:
+    def __init__(self, n):
+        self.parent = list(range(n))
+        self.rank = [0] * n
+
+    def find(self, x):
+        if self.parent[x] != x:
+            self.parent[x] = self.find(self.parent[x])
+        return self.parent[x]
+
+    def union(self, x, y):
+        rx, ry = self.find(x), self.find(y)
+        if rx == ry:
+            return
+        if self.rank[rx] < self.rank[ry]:
+            self.parent[rx] = ry
+        else:
+            self.parent[ry] = rx
+            if self.rank[rx] == self.rank[ry]:
+                self.rank[rx] += 1

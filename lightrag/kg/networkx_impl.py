@@ -38,6 +38,10 @@ class NetworkXStorage(BaseGraphStorage):
         nx.write_graphml(graph, file_name)
 
     def __post_init__(self):
+        self.upsert_node_cache = []
+        self.del_node_cache = []
+        self.upsert_edge_cache = []
+        self.del_edge_cache = []
         working_dir = self.global_config["working_dir"]
         if self.workspace:
             # Include workspace in the file path for data isolation
@@ -539,6 +543,16 @@ class NetworkXStorage(BaseGraphStorage):
 
     async def index_done_callback(self) -> bool:
         """Save data to disk"""
+        graph = await self._get_graph()
+        if self.upsert_node_cache:   
+            graph.add_nodes_from(self.upsert_node_cache)
+            self.upsert_node_cache = []
+        if self.del_node_cache:
+            graph.remove_nodes_from(self.del_node_cache)
+            self.del_node_cache = []
+        if self.upsert_edge_cache:
+            graph.add_edges_from(self.upsert_edge_cache)
+            self.upsert_edge_cache = []
         async with self._storage_lock:
             # Check if storage was updated by another process
             if self.storage_updated.value:

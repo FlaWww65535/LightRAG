@@ -1197,6 +1197,7 @@ async def _merge_entities_impl(
     target_entity_data: dict[str, Any] = None,
     entity_chunks_storage=None,
     relation_chunks_storage=None,
+    is_vdb_op:bool = False
 ) -> dict[str, Any]:
     """Internal helper that merges entities without acquiring storage locks.
 
@@ -1221,6 +1222,8 @@ async def _merge_entities_impl(
         Caller must acquire appropriate locks before calling this function.
         All source entities and the target entity should be locked together.
     """
+    log_info = f"Entity Merge: merging {len(source_entities)} source entities to target entity '{target_entity}'\n"
+    time_cost_list = []
     # Default merge strategy for entities
     default_entity_merge_strategy = {
         "description": "concatenate",
@@ -1238,7 +1241,7 @@ async def _merge_entities_impl(
             **merge_strategy,
         }
     target_entity_data = {} if target_entity_data is None else target_entity_data
-
+    start_time = time.time()
     # 1. Check if all source entities exist
     source_entities_data = {}
     for entity_name in source_entities:
@@ -1247,7 +1250,9 @@ async def _merge_entities_impl(
             raise ValueError(f"Source entity '{entity_name}' does not exist")
         node_data = await chunk_entity_relation_graph.get_node(entity_name)
         source_entities_data[entity_name] = node_data
-
+    end_time = time.time()
+    time_cost_list.append(end_time - start_time)
+    start_time = time.time()
     # 2. Check if target entity exists and get its data if it does
     target_exists = await chunk_entity_relation_graph.has_node(target_entity)
     existing_target_entity_data = {}
@@ -1255,7 +1260,9 @@ async def _merge_entities_impl(
         existing_target_entity_data = await chunk_entity_relation_graph.get_node(
             target_entity
         )
-
+    end_time = time.time()
+    time_cost_list.append(end_time - start_time)
+    start_time = time.time()
     # 3. Merge entity data
     merged_entity_data = _merge_attributes(
         list(source_entities_data.values())
@@ -1263,7 +1270,9 @@ async def _merge_entities_impl(
         effective_entity_merge_strategy,
         filter_none_only=False,  # Use entity behavior: filter falsy values
     )
-
+    end_time = time.time()
+    time_cost_list.append(end_time - start_time)
+    start_time = time.time()
     # Apply any explicitly provided target entity data (overrides merged data)
     for key, value in target_entity_data.items():
         merged_entity_data[key] = value
@@ -1271,7 +1280,9 @@ async def _merge_entities_impl(
     # 4. Get all relationships of the source entities and target entity (if exists)
     all_relations = []
     entities_to_collect = source_entities.copy()
-
+    end_time = time.time()
+    time_cost_list.append(end_time - start_time)
+    start_time = time.time()
     # If target entity exists and not already in source_entities, add it
     if target_exists and target_entity not in source_entities:
         entities_to_collect.append(target_entity)
@@ -1285,7 +1296,9 @@ async def _merge_entities_impl(
                 if src == entity_name:
                     edge_data = await chunk_entity_relation_graph.get_edge(src, tgt)
                     all_relations.append((src, tgt, edge_data))
-
+    end_time = time.time()
+    time_cost_list.append(end_time - start_time)
+    start_time = time.time()
     # 5. Create or update the target entity
     merged_entity_data["entity_id"] = target_entity
     if not target_exists:
@@ -1294,7 +1307,9 @@ async def _merge_entities_impl(
     else:
         await chunk_entity_relation_graph.upsert_node(target_entity, merged_entity_data)
         logger.info(f"Entity Merge: Updated target '{target_entity}'")
-
+    end_time = time.time()
+    time_cost_list.append(end_time - start_time)
+    start_time = time.time()
     # 6. Recreate all relations pointing to the target entity in KG
     # Also collect chunk tracking information in the same loop
     relation_updates = {}  # Track relationships that need to be merged
@@ -1405,12 +1420,15 @@ async def _merge_entities_impl(
             logger.info(
                 f"Entity Merge: {len(updates)} relation chunk tracking records updated"
             )
-
+    end_time = time.time()
+    time_cost_list.append(end_time - start_time)
+    start_time = time.time()
     # 7. Update relationship vector representations
     logger.debug(
         f"Entity Merge: deleting {len(relations_to_delete)} relations from vdb"
     )
-    await relationships_vdb.delete(relations_to_delete)
+    if is_vdb_op:
+        await relationships_vdb.delete(relations_to_delete)
 
     for rel_data in relation_updates.values():
         edge_data = rel_data["data"]
@@ -1438,13 +1456,16 @@ async def _merge_entities_impl(
                 "file_path": edge_data.get("file_path", ""),
             }
         }
-        await relationships_vdb.upsert(relation_data_for_vdb)
+        if is_vdb_op:
+            await relationships_vdb.batch_upsert(relation_data_for_vdb)
         logger.debug(
             f"Entity Merge: updating vdb `{normalized_src}`~`{normalized_tgt}`"
         )
 
     logger.info(f"Entity Merge: {len(relation_updates)} relations in vdb updated")
-
+    end_time = time.time()
+    time_cost_list.append(end_time - start_time)
+    start_time = time.time()
     # 8. Update entity vector representation
     description = merged_entity_data.get("description", "")
     source_id = merged_entity_data.get("source_id", "")
@@ -1462,9 +1483,12 @@ async def _merge_entities_impl(
             "file_path": merged_entity_data.get("file_path", ""),
         }
     }
-    await entities_vdb.upsert(entity_data_for_vdb)
+    if is_vdb_op:
+        await entities_vdb.batch_upsert(entity_data_for_vdb)
     logger.info(f"Entity Merge: updating vdb `{target_entity}`")
-
+    end_time = time.time()
+    time_cost_list.append(end_time - start_time)
+    start_time = time.time()
     # 9. Merge entity chunk tracking (source entities first, then target entity)
     if entity_chunks_storage is not None:
         all_chunk_id_lists = []
@@ -1516,36 +1540,58 @@ async def _merge_entities_impl(
             logger.info(
                 f"Entity Merge: find {len(merged_chunk_ids)} chunks related to '{target_entity}'"
             )
-
+    end_time = time.time()
+    time_cost_list.append(end_time - start_time)
+    start_time = time.time()
     # 10. Delete source entities
+    delete_part_time = {
+        "graph":0.0,
+        "vdb":0.0
+    }
     for entity_name in source_entities:
         if entity_name == target_entity:
-            logger.warning(
+            logger.debug(
                 f"Entity Merge: source entity'{entity_name}' is same as target entity"
             )
             continue
 
         logger.info(f"Entity Merge: deleting '{entity_name}' from KG and vdb")
-
+        delete_start_time = time.time()
         # Delete entity node and related edges from knowledge graph
         await chunk_entity_relation_graph.delete_node(entity_name)
-
+        delete_end_time = time.time()
+        delete_part_time["graph"] += delete_end_time - delete_start_time
+        delete_start_time = time.time()
         # Delete entity record from vector database
         entity_id = compute_mdhash_id(entity_name, prefix="ent-")
-        await entities_vdb.delete([entity_id])
-
-    # 11. Save changes
-    await _persist_graph_updates(
-        entities_vdb=entities_vdb,
-        relationships_vdb=relationships_vdb,
-        chunk_entity_relation_graph=chunk_entity_relation_graph,
-        entity_chunks_storage=entity_chunks_storage,
-        relation_chunks_storage=relation_chunks_storage,
-    )
+        if is_vdb_op:
+            await entities_vdb.lazy_delete([entity_id])
+        delete_end_time = time.time()
+        delete_part_time["vdb"] += delete_end_time - delete_start_time
+    end_time = time.time()
+    time_cost_list.append(end_time - start_time)
+    start_time = time.time()
+    # # 11. Save changes
+    # await _persist_graph_updates(
+    #     entities_vdb=entities_vdb,
+    #     relationships_vdb=relationships_vdb,
+    #     chunk_entity_relation_graph=chunk_entity_relation_graph,
+    #     entity_chunks_storage=entity_chunks_storage,
+    #     relation_chunks_storage=relation_chunks_storage,
+    # )
 
     logger.info(
         f"Entity Merge: successfully merged {len(source_entities)} entities into '{target_entity}'"
     )
+    end_time = time.time()
+    time_cost_list.append(end_time - start_time)
+    start_time = time.time()
+    for idx, time_cost in enumerate(time_cost_list):
+        log_info += f"Step{idx}:time cost: {time_cost}\n"
+    for key, value in delete_part_time.items():
+        log_info += f"{key} time cost: {value}\n"
+    log_info += f"Total time cost: {sum(time_cost_list)}\n"
+    logger.info(log_info)
     return await get_entity_info(
         chunk_entity_relation_graph,
         entities_vdb,
@@ -1553,7 +1599,23 @@ async def _merge_entities_impl(
         include_vector_data=True,
     )
 
-
+async def _merge_entities_effective_impl(
+    chunk_entity_relation_graph,
+    entities_vdb,
+    relationships_vdb,
+    source_entities: list[str],
+    target_entity: str,
+    *,
+    merge_strategy: dict[str, str] = None,
+    target_entity_data: dict[str, Any] = None,
+    entity_chunks_storage=None,
+    relation_chunks_storage=None,
+    is_vdb_op:bool = False
+) -> dict[str, Any]:
+    """
+    Internal helper that merges entities without acquiring storage locks.
+    """
+    pass
 async def amerge_entities(
     chunk_entity_relation_graph,
     entities_vdb,

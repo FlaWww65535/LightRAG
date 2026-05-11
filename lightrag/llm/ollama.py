@@ -152,6 +152,7 @@ async def _ollama_model_if_cache(
 
 async def ollama_model_complete(
     prompt,
+    model_name,
     system_prompt=None,
     history_messages=[],
     enable_cot: bool = False,
@@ -161,7 +162,7 @@ async def ollama_model_complete(
     keyword_extraction = kwargs.pop("keyword_extraction", None)
     if keyword_extraction:
         kwargs["format"] = "json"
-    model_name = kwargs["hashing_kv"].global_config["llm_model_name"]
+    # model_name = kwargs["hashing_kv"].global_config["llm_model_name"]
     return await _ollama_model_if_cache(
         model_name,
         prompt,
