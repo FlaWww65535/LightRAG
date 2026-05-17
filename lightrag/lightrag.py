@@ -2367,8 +2367,12 @@ class LightRAG:
         self, is_vec:bool = False
     ):
         from tqdm import tqdm
-        pipeline_status = await get_namespace_data("pipeline_status")
-        pipeline_status_lock = get_pipeline_status_lock()
+        pipeline_status = await get_namespace_data(
+            "pipeline_status", workspace=self.workspace
+        )
+        pipeline_status_lock = get_namespace_lock(
+            "pipeline_status", workspace=self.workspace
+        )
         semaphore = asyncio.Semaphore(self.max_parallel_insert)
 
         # raw_entities: List[Dict[str, Any]]
