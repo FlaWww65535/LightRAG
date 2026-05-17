@@ -89,6 +89,9 @@ async def _ollama_model_if_cache(
         headers["Authorization"] = f"Bearer {api_key}"
 
     host = _coerce_host_for_cloud_model(host, model)
+    logger.debug(
+        f"Ollama chat client configuration: host={host}, timeout={timeout}, headers={headers}"
+    )
 
     ollama_client = ollama.AsyncClient(host=host, timeout=timeout, headers=headers)
 
@@ -235,6 +238,9 @@ async def ollama_embed(
     timeout = kwargs.pop("timeout", None)
 
     host = _coerce_host_for_cloud_model(host, embed_model)
+    logger.debug(
+        f"Ollama embed client configuration: host={host}, timeout={timeout}, headers={headers}"
+    )
 
     ollama_client = ollama.AsyncClient(host=host, timeout=timeout, headers=headers)
     try:

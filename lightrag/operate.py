@@ -1635,6 +1635,7 @@ async def _merge_nodes_then_upsert(
     pipeline_status_lock=None,
     llm_response_cache: BaseKVStorage | None = None,
     entity_chunks_storage: BaseKVStorage | None = None,
+    is_debug: bool = False,
 ):
     """Get existing nodes from knowledge graph use name,if exists, merge data, else create, then upsert."""
     timing_start = time.perf_counter()
@@ -2257,7 +2258,6 @@ async def _merge_edges_then_upsert(
         else:
             logger.debug(status_message)
 
-        stage_time.append(time.time())
         # 11. Update both graph and vector db
         for need_insert_id in [src_id, tgt_id]:
             # Optimization: Use get_node instead of has_node + get_node
@@ -2668,7 +2668,7 @@ async def merge_nodes_and_edges(
                         pipeline_status_lock,
                         llm_response_cache,
                         entity_chunks_storage,
-                        merge_is_debug,
+                        is_debug=merge_is_debug,
                     )
 
                     return entity_data
