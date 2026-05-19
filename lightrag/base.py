@@ -350,6 +350,16 @@ class BaseVectorStorage(StorageNameSpace, ABC):
             Format: {id: [vector_values], ...}
         """
         pass
+    async def export_as_fvecs(self) -> str:
+        """Export vectors in fvecs format. Override in backends that support it."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support export_as_fvecs"
+        )
+    async def export_as_txt(self) -> str:
+        """Export vectors as plain text. Override in backends that support it."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support export_as_txt"
+        )
 
 
 @dataclass

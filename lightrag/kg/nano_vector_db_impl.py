@@ -474,16 +474,13 @@ class NanoVectorDBStorage(BaseVectorStorage):
                 vector_list.append(vector_f32)
                 
         if vector_list:
-            vectors = np.stack(vector_list)  # (n, d)
+            vectors = np.ascontiguousarray(np.stack(vector_list), dtype=np.float32)
             n, d = vectors.shape
-            # Create dimension column: each row gets the same value d (int32)
-            dims = np.full((n, 1), d, dtype=np.int32)
-            # Concatenate dims and vectors
-            fvecs_data = np.hstack([dims, vectors.reshape(n, d)]).astype(np.float32)
-            with open(output_path, 'wb') as f:
+            with open(output_path, "wb") as f:
                 for i in range(n):
                     f.write(np.int32(d).tobytes())
-                    f.write(fvecs_data[i].tobytes())
+                    f.write(vectors[i].tobytes())
+        return output_path
     async def export_as_txt(self):
         """Export the vector data as txt format"""
         output_path = os.path.join(self.global_config["working_dir"], f"vdb_{self.namespace}.txt")

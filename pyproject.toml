@@ -84,6 +84,7 @@ api = [
     "python-jose[cryptography]",
     "python-multipart",
     "pytz",
+    "sentence-transformers",
     "uvicorn",
     "gunicorn",
     # Document processing dependencies (required for API document upload functionality)

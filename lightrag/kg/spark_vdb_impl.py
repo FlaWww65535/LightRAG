@@ -63,6 +63,12 @@ class SparkVectorDBStorage(BaseVectorStorage):
                 os.getenv("SPARK_VDB_MAX_POLL_SECONDS", 3600),
             )
         )
+        spark_ws = (
+            kwargs.get("spark_workspace_name")
+            or os.getenv("SPARK_WORKSPACE_NAME")
+            or self.workspace
+        )
+        self._spark_workspace_name = str(spark_ws).strip() if spark_ws else ""
 
         working_dir = self.global_config["working_dir"]
         if self.workspace:
@@ -91,6 +97,24 @@ class SparkVectorDBStorage(BaseVectorStorage):
                 f"(supported: {list(_SPARK_TARGETS)})"
             )
         return target
+
+    def _parse_search_hits(self, status: dict[str, Any]) -> list[dict[str, Any]]:
+        topk = status.get("topk")
+        if isinstance(topk, list) and topk:
+            if isinstance(topk[0], dict):
+                return topk
+            return [{"id": sid, "distance": None} for sid in topk]
+
+        results = status.get("results")
+        if isinstance(results, list) and results:
+            first = results[0]
+            if isinstance(first, dict):
+                hits = first.get("topk")
+                if isinstance(hits, list) and hits:
+                    return hits
+
+        topk_ids = status.get("topk_ids") or []
+        return [{"id": sid, "distance": None} for sid in topk_ids]
 
     def _open_meta_client(self) -> NanoVectorDB:
         return NanoVectorDB(
@@ -161,6 +185,13 @@ class SparkVectorDBStorage(BaseVectorStorage):
         if self._http_session is None:
             raise RuntimeError("SparkVectorDBStorage.initialize() was not called")
 
+        if not self._spark_workspace_name:
+            raise ValueError(
+                "spark_workspace_name is required for Spark vector search; "
+                "set vector_db_storage_cls_kwargs['spark_workspace_name'] "
+                "or SPARK_WORKSPACE_NAME"
+            )
+
         dim = self.embedding_func.embedding_dim
         if len(vector) != dim:
             raise ValueError(
@@ -168,8 +199,9 @@ class SparkVectorDBStorage(BaseVectorStorage):
             )
 
         payload = {
+            "workspace_name": self._spark_workspace_name,
             "target": self._spark_target(),
-            "vector": [float(x) for x in vector],
+            "vectors": [[float(x) for x in vector]],
             "topk": int(top_k),
         }
         submit_url = f"{self._api_base}/submit_vector_search"
@@ -178,12 +210,19 @@ class SparkVectorDBStorage(BaseVectorStorage):
 
         logger.debug(
             f"[{self.workspace}][{self.namespace}] Spark submit_vector_search: "
-            f"url={submit_url} target={target} topk={top_k} dim={dim}"
+            f"url={submit_url} workspace_name={self._spark_workspace_name} "
+            f"target={target} topk={top_k} dim={dim}"
         )
 
         async with self._http_session.post(
             submit_url, json=payload, timeout=timeout
         ) as resp:
+            if resp.status >= 400:
+                err_body = await resp.text()
+                logger.error(
+                    f"[{self.workspace}][{self.namespace}] "
+                    f"submit_vector_search {resp.status}: {err_body}"
+                )
             resp.raise_for_status()
             body = await resp.json()
         task_id = body.get("task_id")
@@ -220,20 +259,12 @@ class SparkVectorDBStorage(BaseVectorStorage):
         if not status.get("success"):
             raise RuntimeError(f"Spark vector search failed: {status}")
 
-        topk = status.get("topk")
-        if isinstance(topk, list) and topk:
-            logger.debug(
-                f"[{self.workspace}][{self.namespace}] Spark task completed: "
-                f"task_id={task_id} hits={len(topk)} (topk list)"
-            )
-            return topk
-
-        topk_ids = status.get("topk_ids") or []
+        hits = self._parse_search_hits(status)
         logger.debug(
             f"[{self.workspace}][{self.namespace}] Spark task completed: "
-            f"task_id={task_id} hits={len(topk_ids)} (topk_ids only)"
+            f"task_id={task_id} hits={len(hits)}"
         )
-        return [{"id": sid, "distance": None} for sid in topk_ids]
+        return hits
 
     async def query(
         self, query: str, top_k: int, query_embedding: list[float] | None = None
@@ -357,6 +388,11 @@ class SparkVectorDBStorage(BaseVectorStorage):
 
     async def index_done_callback(self) -> bool:
         return True
+
+    async def finalize(self) -> None:
+        if self._http_session is not None:
+            await self._http_session.close()
+            self._http_session = None
 
     async def drop(self) -> dict[str, str]:
         return {
