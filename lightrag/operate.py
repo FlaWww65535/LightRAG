@@ -4326,6 +4326,65 @@ async def _build_context_str(
     return result, final_data
 
 
+async def _search_result_to_user_raw_data(
+    search_result: dict[str, Any],
+    query_param: QueryParam,
+    hl_keywords: str = "",
+    ll_keywords: str = "",
+) -> dict[str, Any]:
+    """TF 早停：直接包装检索命中的实体和关系，chunks/references 暂留空。"""
+    entities = list(search_result.get("final_entities") or [])
+    relationships = []
+    for relation in search_result.get("final_relations") or []:
+        item = dict(relation)
+        if "src_tgt" in item:
+            item["src_id"], item["tgt_id"] = item.pop("src_tgt")
+        relationships.append(item)
+
+    hl_keywords_list = hl_keywords.split(", ") if hl_keywords else []
+    ll_keywords_list = ll_keywords.split(", ") if ll_keywords else []
+
+    if not entities and not relationships:
+        return {
+            "status": "failure",
+            "message": "Query returned empty dataset.",
+            "data": {},
+            "metadata": {
+                "query_mode": query_param.mode,
+                "keywords": {
+                    "high_level": hl_keywords_list,
+                    "low_level": ll_keywords_list,
+                },
+            },
+        }
+
+    return {
+        "status": "success",
+        "message": "Query processed successfully",
+        "data": {
+            "entities": entities,
+            "relationships": relationships,
+            "chunks": [],
+            "references": [],
+        },
+        "metadata": {
+            "query_mode": query_param.mode,
+            "keywords": {
+                "high_level": hl_keywords_list,
+                "low_level": ll_keywords_list,
+            },
+            "processing_info": {
+                "total_entities_found": len(entities),
+                "total_relations_found": len(relationships),
+                "entities_after_truncation": len(entities),
+                "relations_after_truncation": len(relationships),
+                "merged_chunks_count": 0,
+                "final_chunks_count": 0,
+            },
+        },
+    }
+
+
 # Now let's update the old _build_query_context to use the new architecture
 async def _build_query_context(
     query: str,
@@ -4362,7 +4421,13 @@ async def _build_query_context(
         chunks_vdb,
     )
     if query_param.only_need_context and not query_param.only_need_prompt:
-        return QueryContextResult(context="",raw_data=search_result)
+        raw_data = await _search_result_to_user_raw_data(
+            search_result,
+            query_param,
+            hl_keywords,
+            ll_keywords,
+        )
+        return QueryContextResult(context="", raw_data=raw_data)
 
     if not search_result["final_entities"] and not search_result["final_relations"]:
         if query_param.mode != "mix":
