@@ -114,7 +114,11 @@ class SparkVectorDBStorage(BaseVectorStorage):
                     return hits
 
         topk_ids = status.get("topk_ids") or []
-        return [{"id": sid, "distance": None} for sid in topk_ids]
+        if isinstance(topk_ids, list) and topk_ids:
+            if isinstance(topk_ids[0], dict):
+                return topk_ids
+            return [{"id": sid, "distance": None} for sid in topk_ids]
+        return []
 
     def _open_meta_client(self) -> NanoVectorDB:
         return NanoVectorDB(
@@ -255,6 +259,11 @@ class SparkVectorDBStorage(BaseVectorStorage):
                 f"#{poll_attempt}: task_id={task_id} finished={status.get('finished')} "
                 f"success={status.get('success')}"
             )
+            if status.get("finished"):
+                logger.debug(
+                    f"[{self.workspace}][{self.namespace}] Spark task_status done response: "
+                    f"task_id={task_id} status={status}"
+                )
 
         if not status.get("success"):
             raise RuntimeError(f"Spark vector search failed: {status}")
