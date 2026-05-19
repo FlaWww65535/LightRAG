@@ -576,7 +576,7 @@ class BaseGraphStorage(StorageNameSpace, ABC):
         return result
 
     @abstractmethod
-    async def upsert_node(self, node_id: str, node_data: dict[str, str]) -> None:
+    async def upsert_node(self, node_id: str, node_data: dict[str, Any]) -> None:
         """Insert a new node or update an existing node in the graph.
 
         Importance notes for in-memory storage:
@@ -589,7 +589,7 @@ class BaseGraphStorage(StorageNameSpace, ABC):
             node_data: A dictionary of node properties
         """
 
-    async def upsert_nodes_batch(self, nodes: list[tuple[str, dict[str, str]]]) -> None:
+    async def upsert_nodes_batch(self, nodes: list[tuple[str, dict[str, Any]]]) -> None:
         """Insert or update multiple nodes in a single batch call.
 
         Default implementation falls back to calling upsert_node() serially.
@@ -622,7 +622,7 @@ class BaseGraphStorage(StorageNameSpace, ABC):
         return existing
 
     async def upsert_edges_batch(
-        self, edges: list[tuple[str, str, dict[str, str]]]
+        self, edges: list[tuple[str, str, dict[str, Any]]]
     ) -> None:
         """Insert or update multiple edges in a single batch call.
 
@@ -638,7 +638,7 @@ class BaseGraphStorage(StorageNameSpace, ABC):
 
     @abstractmethod
     async def upsert_edge(
-        self, source_node_id: str, target_node_id: str, edge_data: dict[str, str]
+        self, source_node_id: str, target_node_id: str, edge_data: dict[str, Any]
     ) -> None:
         """Insert a new edge or update an existing edge in the graph.
 

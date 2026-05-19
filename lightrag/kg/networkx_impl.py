@@ -1,7 +1,7 @@
 import os
 from collections import deque
 from dataclasses import dataclass
-from typing import final
+from typing import Any, final
 
 from lightrag.types import KnowledgeGraph, KnowledgeGraphNode, KnowledgeGraphEdge
 from lightrag.utils import logger
@@ -112,6 +112,15 @@ class NetworkXStorage(BaseGraphStorage):
         graph = await self._get_graph()
         return graph.nodes.get(node_id)
 
+    async def get_nodes_batch(self, node_ids: list[str]) -> dict[str, dict]:
+        """Fetch multiple nodes after a single graph access."""
+        graph = await self._get_graph()
+        return {
+            node_id: graph.nodes[node_id]
+            for node_id in node_ids
+            if graph.has_node(node_id)
+        }
+
     async def node_degree(self, node_id: str) -> int:
         graph = await self._get_graph()
         if graph.has_node(node_id):
@@ -130,13 +139,27 @@ class NetworkXStorage(BaseGraphStorage):
         graph = await self._get_graph()
         return graph.edges.get((source_node_id, target_node_id))
 
+    async def get_edges_batch(
+        self, pairs: list[dict[str, str]]
+    ) -> dict[tuple[str, str], dict]:
+        """Fetch multiple edges after a single graph access."""
+        graph = await self._get_graph()
+        result = {}
+        for pair in pairs:
+            src_id = pair["src"]
+            tgt_id = pair["tgt"]
+            edge = graph.edges.get((src_id, tgt_id))
+            if edge is not None:
+                result[(src_id, tgt_id)] = edge
+        return result
+
     async def get_node_edges(self, source_node_id: str) -> list[tuple[str, str]] | None:
         graph = await self._get_graph()
         if graph.has_node(source_node_id):
             return list(graph.edges(source_node_id))
         return None
 
-    async def upsert_node(self, node_id: str, node_data: dict[str, str]) -> None:
+    async def upsert_node(self, node_id: str, node_data: dict[str, Any]) -> None:
         """
         Importance notes:
         1. Changes will be persisted to disk during the next index_done_callback
@@ -147,7 +170,7 @@ class NetworkXStorage(BaseGraphStorage):
         graph.add_node(node_id, **node_data)
 
     async def upsert_edge(
-        self, source_node_id: str, target_node_id: str, edge_data: dict[str, str]
+        self, source_node_id: str, target_node_id: str, edge_data: dict[str, Any]
     ) -> None:
         """
         Importance notes:
@@ -158,7 +181,7 @@ class NetworkXStorage(BaseGraphStorage):
         graph = await self._get_graph()
         graph.add_edge(source_node_id, target_node_id, **edge_data)
 
-    async def upsert_nodes_batch(self, nodes: list[tuple[str, dict[str, str]]]) -> None:
+    async def upsert_nodes_batch(self, nodes: list[tuple[str, dict[str, Any]]]) -> None:
         """Batch insert/update multiple nodes in a single call.
 
         Much faster than calling upsert_node() in a loop for large imports
@@ -181,7 +204,7 @@ class NetworkXStorage(BaseGraphStorage):
         return {nid for nid in node_ids if graph.has_node(nid)}
 
     async def upsert_edges_batch(
-        self, edges: list[tuple[str, str, dict[str, str]]]
+        self, edges: list[tuple[str, str, dict[str, Any]]]
     ) -> None:
         """Batch insert/update multiple edges in a single call.
 

@@ -175,7 +175,7 @@ async def _handle_entity_relation_summary(
     separator: str,
     global_config: dict,
     llm_response_cache: BaseKVStorage | None = None,
-    using_LLM: bool = True,
+    using_LLM: bool = False,
 ) -> tuple[str, bool]:
     """Handle entity relation description summary using map-reduce approach.
 
@@ -199,8 +199,24 @@ async def _handle_entity_relation_summary(
     if not description_list:
         return "", False
 
+    # Insert-time graph construction is LLM-free by default. Preserve all
+    # already-selected descriptions locally instead of paying summary cost.
+    if using_LLM is False:
+        tokenizer = global_config.get("tokenizer")
+        summary_max_tokens = global_config.get("summary_max_tokens")
+        local_descriptions = [desc for desc in description_list if desc]
+        if tokenizer is not None and summary_max_tokens:
+            local_descriptions = truncate_list_by_token_size(
+                local_descriptions,
+                key=lambda desc: desc,
+                max_token_size=int(summary_max_tokens),
+                tokenizer=tokenizer,
+            )
+        final_description = separator.join(local_descriptions)
+        return final_description if final_description else "", False
+
     # If only one description, return it directly (no need for LLM call)
-    if len(description_list) >= 1 or using_LLM is False:
+    if len(description_list) == 1:
         return description_list[0], False
 
     # Get configuration
@@ -1697,7 +1713,11 @@ async def _merge_nodes_then_upsert(
         # 2. Merging new source ids with existing ones
         full_source_ids = merge_source_ids(existing_full_source_ids, new_source_ids)
 
-        if entity_chunks_storage is not None and full_source_ids:
+        if (
+            entity_chunks_storage is not None
+            and full_source_ids
+            and full_source_ids != existing_full_source_ids
+        ):
             await entity_chunks_storage.upsert(
                 {
                     entity_name: {
@@ -1918,10 +1938,7 @@ async def _merge_nodes_then_upsert(
             created_at=int(time.time()),
             truncate=truncation_info,
         )
-        await knowledge_graph_inst.upsert_node(
-            entity_name,
-            node_data=node_data,
-        )
+        await knowledge_graph_inst.upsert_nodes_batch([(entity_name, node_data)])
         node_data["entity_name"] = entity_name
         if entity_vdb is not None:
             entity_vdb_id = compute_mdhash_id(str(entity_name), prefix="ent-")
@@ -1981,38 +1998,42 @@ async def _merge_edges_then_upsert(
         already_file_paths = []
 
         # 1. Get existing edge data from graph storage
-        if await knowledge_graph_inst.has_edge(src_id, tgt_id):
-            already_edge = await knowledge_graph_inst.get_edge(src_id, tgt_id)
-            # Handle the case where get_edge returns None or missing fields
-            if already_edge:
-                # Get weight with default 1.0 if missing
-                already_weights.append(already_edge.get("weight", 1.0))
+        existing_edges = await knowledge_graph_inst.get_edges_batch(
+            [{"src": src_id, "tgt": tgt_id}]
+        )
+        already_edge = existing_edges.get((src_id, tgt_id)) or existing_edges.get(
+            (tgt_id, src_id)
+        )
+        # Handle the case where get_edge returns None or missing fields
+        if already_edge:
+            # Get weight with default 1.0 if missing
+            already_weights.append(already_edge.get("weight", 1.0))
 
-                # Get source_id with empty string default if missing or None
-                if already_edge.get("source_id") is not None:
-                    already_source_ids.extend(
-                        already_edge["source_id"].split(GRAPH_FIELD_SEP)
-                    )
+            # Get source_id with empty string default if missing or None
+            if already_edge.get("source_id") is not None:
+                already_source_ids.extend(
+                    already_edge["source_id"].split(GRAPH_FIELD_SEP)
+                )
 
-                # Get file_path with empty string default if missing or None
-                if already_edge.get("file_path") is not None:
-                    already_file_paths.extend(
-                        already_edge["file_path"].split(GRAPH_FIELD_SEP)
-                    )
+            # Get file_path with empty string default if missing or None
+            if already_edge.get("file_path") is not None:
+                already_file_paths.extend(
+                    already_edge["file_path"].split(GRAPH_FIELD_SEP)
+                )
 
-                # Get description with empty string default if missing or None
-                if already_edge.get("description") is not None:
-                    already_description.extend(
-                        already_edge["description"].split(GRAPH_FIELD_SEP)
-                    )
+            # Get description with empty string default if missing or None
+            if already_edge.get("description") is not None:
+                already_description.extend(
+                    already_edge["description"].split(GRAPH_FIELD_SEP)
+                )
 
-                # Get keywords with empty string default if missing or None
-                if already_edge.get("keywords") is not None:
-                    already_keywords.extend(
-                        split_string_by_multi_markers(
-                            already_edge["keywords"], [GRAPH_FIELD_SEP]
-                        )
+            # Get keywords with empty string default if missing or None
+            if already_edge.get("keywords") is not None:
+                already_keywords.extend(
+                    split_string_by_multi_markers(
+                        already_edge["keywords"], [GRAPH_FIELD_SEP]
                     )
+                )
 
         new_source_ids = [dp["source_id"] for dp in edges_data if dp.get("source_id")]
 
@@ -2035,7 +2056,11 @@ async def _merge_edges_then_upsert(
         # 2. Merge new source ids with existing ones
         full_source_ids = merge_source_ids(existing_full_source_ids, new_source_ids)
 
-        if relation_chunks_storage is not None and full_source_ids:
+        if (
+            relation_chunks_storage is not None
+            and full_source_ids
+            and full_source_ids != existing_full_source_ids
+        ):
             await relation_chunks_storage.upsert(
                 {
                     storage_key: {
@@ -2259,9 +2284,12 @@ async def _merge_edges_then_upsert(
             logger.debug(status_message)
 
         # 11. Update both graph and vector db
+        existing_nodes = await knowledge_graph_inst.get_nodes_batch([src_id, tgt_id])
+        node_upserts: list[tuple[str, dict[str, Any]]] = []
+        entity_chunk_updates: dict[str, dict[str, Any]] = {}
         for need_insert_id in [src_id, tgt_id]:
             # Optimization: Use get_node instead of has_node + get_node
-            existing_node = await knowledge_graph_inst.get_node(need_insert_id)
+            existing_node = existing_nodes.get(need_insert_id)
 
             if existing_node is None:
                 # Node doesn't exist - create new node
@@ -2277,22 +2305,16 @@ async def _merge_edges_then_upsert(
                     "created_at": node_created_at,
                     "truncate": "",
                 }
-                await knowledge_graph_inst.upsert_node(
-                    need_insert_id, node_data=node_data
-                )
+                node_upserts.append((need_insert_id, node_data))
 
                 # Update entity_chunks_storage for the newly created entity
                 if entity_chunks_storage is not None:
                     chunk_ids = [chunk_id for chunk_id in full_source_ids if chunk_id]
                     if chunk_ids:
-                        await entity_chunks_storage.upsert(
-                            {
-                                need_insert_id: {
-                                    "chunk_ids": chunk_ids,
-                                    "count": len(chunk_ids),
-                                }
-                            }
-                        )
+                        entity_chunk_updates[need_insert_id] = {
+                            "chunk_ids": chunk_ids,
+                            "count": len(chunk_ids),
+                        }
 
                 if entity_vdb is not None:
                     entity_vdb_id = compute_mdhash_id(need_insert_id, prefix="ent-")
@@ -2365,14 +2387,10 @@ async def _merge_edges_then_upsert(
                     and merged_full_source_ids != existing_full_source_ids
                 ):
                     updated = True
-                    await entity_chunks_storage.upsert(
-                        {
-                            need_insert_id: {
-                                "chunk_ids": merged_full_source_ids,
-                                "count": len(merged_full_source_ids),
-                            }
-                        }
-                    )
+                    entity_chunk_updates[need_insert_id] = {
+                        "chunk_ids": merged_full_source_ids,
+                        "count": len(merged_full_source_ids),
+                    }
 
                 # 4. Apply source_ids limit for graph and vector db
                 limit_method = global_config.get(
@@ -2389,9 +2407,10 @@ async def _merge_edges_then_upsert(
                 # 5. Update graph database and vector database with limited source_ids (conditional)
                 limited_source_id_str = GRAPH_FIELD_SEP.join(limited_source_ids)
                 already_file_paths = []
-                already_node = await knowledge_graph_inst.get_node(need_insert_id)
-                if already_node:
-                    already_file_paths.extend(already_node["file_path"].split(GRAPH_FIELD_SEP))
+                if existing_node:
+                    already_file_paths.extend(
+                        existing_node.get("file_path", "").split(GRAPH_FIELD_SEP)
+                    )
                 
                 file_paths_list = []
                 seen_paths = set()
@@ -2416,9 +2435,7 @@ async def _merge_edges_then_upsert(
                         "source_id": limited_source_id_str,
                         "file_path": file_path,
                     }
-                    await knowledge_graph_inst.upsert_node(
-                        need_insert_id, node_data=updated_node_data
-                    )
+                    node_upserts.append((need_insert_id, updated_node_data))
 
                     # Update vector database
                     if entity_vdb is not None:
@@ -2460,22 +2477,24 @@ async def _merge_edges_then_upsert(
                             pipeline_status["latest_message"] = status_message
                             pipeline_status["history_messages"].append(status_message)
 
+        if entity_chunk_updates and entity_chunks_storage is not None:
+            await entity_chunks_storage.upsert(entity_chunk_updates)
+        if node_upserts:
+            await knowledge_graph_inst.upsert_nodes_batch(node_upserts)
+
         edge_created_at = int(time.time())
         if is_debug:
             print("graph insert start")
-        await knowledge_graph_inst.upsert_edge(
-            src_id,
-            tgt_id,
-            edge_data=dict(
-                weight=weight,
-                description=description,
-                keywords=keywords,
-                source_id=source_id,
-                file_path=file_path,
-                created_at=edge_created_at,
-                truncate=truncation_info,
-            ),
+        edge_graph_data = dict(
+            weight=weight,
+            description=description,
+            keywords=keywords,
+            source_id=source_id,
+            file_path=file_path,
+            created_at=edge_created_at,
+            truncate=truncation_info,
         )
+        await knowledge_graph_inst.upsert_edges_batch([(src_id, tgt_id, edge_graph_data)])
         if is_debug:
             print("Stage 11 end, updated edge:")
             updated_edge = await knowledge_graph_inst.get_edge(src_id, tgt_id)
@@ -2755,12 +2774,7 @@ async def merge_nodes_and_edges(
         pipeline_status["history_messages"].append(log_message)
 
     async def _locked_process_edges(edge_key, edges):
-        if is_debug:
-            print(f">>> EDGE START: {edge_key}")  # 添加这行
-
         async with semaphore:
-            if is_debug:
-                print(f">>> EDGE GOT SEMAPHORE: {edge_key}")  # 添加这行
             # Check for cancellation before processing edges
             if pipeline_status is not None and pipeline_status_lock is not None:
                 async with pipeline_status_lock:
@@ -2778,13 +2792,8 @@ async def merge_nodes_and_edges(
                 namespace=namespace,
                 enable_logging=False,
             ):
-                if is_debug:
-                    print(f">>> EDGE GOT LOCK: {edge_key}")  # 添加这行
-                    logger.debug(f">>> EDGE GOT LOCK: {edge_key}")  # 添加这行
                 try:
                     added_entities = []  # Track entities added during edge processing
-                    logger.debug(f"Processing relation {sorted_edge_key}")  # 添加这行
-                    merge_edge_start_time = time.time()
                     if "xIksf3q_August2015.csv" in file_path\
                     and any("Leeds City Council" == s for s in edge_key):
                         merge_is_debug = True
@@ -2806,12 +2815,8 @@ async def merge_nodes_and_edges(
                         entity_chunks_storage,  # Add entity_chunks_storage parameter
                         merge_is_debug,
                     )
-                    merge_edge_end_time = time.time()
-                    # if is_debug:
-                    #     print(f"merge_edge time:{merge_edge_end_time-merge_edge_start_time:.3f}")
                     if edge_data is None:
                         return None, []
-                    logger.debug(f">>> EDGE RELEASE KEY: {edge_key}")  # 添加这行
                     return edge_data, added_entities
 
                 except Exception as e:
