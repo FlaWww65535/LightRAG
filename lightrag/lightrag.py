@@ -2477,8 +2477,8 @@ class LightRAG:
 
         for entity_data in tqdm(all_entities,desc="embed entity"):
             entity_name = entity_data.get("id","")
-            if entity_name == "Leeds City Council":
-                print(f"entity_data: {entity_data}")
+            # if entity_name == "Leeds City Council":
+            #     print(f"entity_data: {entity_data}")
             description = entity_data.get("description","")
             entity_type = entity_data.get("entity_type","")
             source_id = entity_data.get("source_id","")
