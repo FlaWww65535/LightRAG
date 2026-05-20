@@ -101,6 +101,7 @@ from lightrag.operate import (
     chunking_by_token_size,
     extract_entities,
     merge_nodes_and_edges,
+    merge_nodes_and_edges_singleThreadFast,
     kg_query,
     naive_query,
     rebuild_knowledge_from_chunks,
@@ -2363,6 +2364,59 @@ class LightRAG:
                 pipeline_status["latest_message"] = log_message
                 pipeline_status["history_messages"].append(log_message)
 
+    async def _preprocess_raw_docs_to_chunk_results_singleThreadFast(
+        self,
+    ) -> tuple[dict[str, list], dict[str, str]]:
+        """Load raw entity/relation KV records into per-doc chunk_results."""
+        all_docs = await self.doc_status.get_docs_by_status(DocStatus.PROCESSED)
+        doc_results: dict[str, list] = {}
+        doc_paths: dict[str, str] = {}
+
+        for doc_id in all_docs.keys():
+            raw_entities_record = await self.raw_entities.get_by_id(doc_id)
+            raw_relations_record = await self.raw_relations.get_by_id(doc_id)
+            if raw_entities_record is None:
+                raw_entities_list: List[Dict] = []
+                logger.warning(f"No raw entities record found for {doc_id}")
+            else:
+                raw_entities_list: List[Dict] = raw_entities_record.get("metadata", [])
+
+            cleaned_entities_list: List[Dict] = []
+            for d in raw_entities_list:
+                cleaned_dict = {k: v for k, v in d.items() if k != "nan"}
+                if cleaned_dict:
+                    cleaned_entities_list.append(cleaned_dict)
+
+            if raw_relations_record is None:
+                raw_relations_list: List[Dict] = []
+                logger.warning(f"No raw relations record found for {doc_id}")
+            else:
+                raw_relations_list: List[Dict] = raw_relations_record.get("metadata", [])
+
+            mapped_chunks_relations: List[Dict[tuple[str, str], Any]] = []
+            sep = GRAPH_FIELD_SEP
+            for relation in raw_relations_list:
+                mapped_relations: Dict[tuple[str, str], Any] = {}
+                for k, v in relation.items():
+                    if sep in k:
+                        src, tgt = k.split(sep, 1)
+                        if src == tgt:
+                            continue
+                        if src == "nan" or tgt == "nan":
+                            continue
+                        mapped_relations[(src, tgt)] = v
+                    else:
+                        mapped_relations[(k, "")] = v
+                        logger.warning(f"No separator found in relation key: {k}")
+                mapped_chunks_relations.append(mapped_relations)
+
+            doc_results[doc_id] = list(
+                zip(cleaned_entities_list, mapped_chunks_relations)
+            )
+            doc_paths[doc_id] = all_docs[doc_id].file_path
+
+        return doc_results, doc_paths
+
     async def insert_raw_data(
         self, is_vec:bool = False
     ):
@@ -2470,7 +2524,60 @@ class LightRAG:
         print(f"Process time:{process_end_time-process_start_time}")
         
         return
-       
+
+    async def insert_raw_data_singleThreadFast(self, is_vec: bool = False) -> None:
+        """Build the knowledge graph from raw KV data using sequential merge (no keyed locks)."""
+        from tqdm import tqdm
+
+        pipeline_status = await get_namespace_data(
+            "pipeline_status", workspace=self.workspace
+        )
+        pipeline_status_lock = get_namespace_lock(
+            "pipeline_status", workspace=self.workspace
+        )
+
+        preprocess_start_time = int(time.time())
+        doc_results, doc_paths = (
+            await self._preprocess_raw_docs_to_chunk_results_singleThreadFast()
+        )
+        preprocess_end_time = int(time.time())
+        print(f"Preprocess time:{preprocess_end_time - preprocess_start_time}")
+
+        pbar = tqdm(
+            total=len(doc_results),
+            bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt}",
+        )
+
+        process_start_time = int(time.time())
+        try:
+            for doc_id in sorted(doc_results):
+                await merge_nodes_and_edges_singleThreadFast(
+                    chunk_results=doc_results[doc_id],
+                    knowledge_graph_inst=self.chunk_entity_relation_graph,
+                    entity_vdb=self.entities_vdb,
+                    relationships_vdb=self.relationships_vdb,
+                    global_config=asdict(self),
+                    full_entities_storage=self.full_entities,
+                    full_relations_storage=self.full_relations,
+                    doc_id=doc_id,
+                    pipeline_status=pipeline_status,
+                    pipeline_status_lock=pipeline_status_lock,
+                    entity_chunks_storage=self.entity_chunks,
+                    relation_chunks_storage=self.relation_chunks,
+                    file_path=doc_paths[doc_id],
+                    is_vector=is_vec,
+                )
+                pbar.update(1)
+        except Exception as e:
+            logger.error(f"Failed to process batch (singleThreadFast): {e}")
+            raise
+        finally:
+            pbar.close()
+
+        await self._insert_done()
+        process_end_time = int(time.time())
+        print(f"Process time:{process_end_time - process_start_time}")
+
     async def embed_node(self,only_name:bool = False):
         all_entities:list[dict] = await self.chunk_entity_relation_graph.get_all_nodes()
         print("entity number:",len(all_entities))

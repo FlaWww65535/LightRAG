@@ -2977,6 +2977,365 @@ async def merge_nodes_and_edges(
         pipeline_status["history_messages"].append(log_message)
 
 
+async def _finalize_doc_entity_relation_index_singleThreadFast(
+    *,
+    processed_entities: list,
+    all_added_entities: list,
+    processed_edges: list,
+    doc_id: str,
+    full_entities_storage: BaseKVStorage | None,
+    full_relations_storage: BaseKVStorage | None,
+    pipeline_status: dict | None,
+    pipeline_status_lock,
+) -> None:
+    """Phase 3 for single-thread merge: update per-document entity/relation indexes."""
+    if not (full_entities_storage and full_relations_storage and doc_id):
+        return
+
+    phase3_start = time.perf_counter()
+    try:
+        final_entity_names = set()
+
+        for entity_data in processed_entities:
+            if entity_data and entity_data.get("entity_name"):
+                final_entity_names.add(entity_data["entity_name"])
+
+        for added_entity in all_added_entities:
+            if added_entity and added_entity.get("entity_name"):
+                final_entity_names.add(added_entity["entity_name"])
+
+        final_relation_pairs = set()
+        for edge_data in processed_edges:
+            if edge_data:
+                src_id = edge_data.get("src_id")
+                tgt_id = edge_data.get("tgt_id")
+                if src_id and tgt_id:
+                    final_relation_pairs.add(tuple(sorted([src_id, tgt_id])))
+
+        log_message = (
+            f"Phase 3: Updating final {len(final_entity_names)}"
+            f"({len(processed_entities)}+{len(all_added_entities)}) entities and "
+            f" {len(final_relation_pairs)} relations from {doc_id}"
+        )
+        logger.info(log_message)
+        if pipeline_status is not None and pipeline_status_lock is not None:
+            async with pipeline_status_lock:
+                pipeline_status["latest_message"] = log_message
+                pipeline_status["history_messages"].append(log_message)
+
+        if final_entity_names:
+            await full_entities_storage.upsert(
+                {
+                    doc_id: {
+                        "entity_names": list(final_entity_names),
+                        "count": len(final_entity_names),
+                    }
+                }
+            )
+
+        if final_relation_pairs:
+            await full_relations_storage.upsert(
+                {
+                    doc_id: {
+                        "relation_pairs": [list(pair) for pair in final_relation_pairs],
+                        "count": len(final_relation_pairs),
+                    }
+                }
+            )
+
+        logger.debug(
+            f"Updated entity-relation index for document {doc_id}: "
+            f"{len(final_entity_names)} entities "
+            f"(original: {len(processed_entities)}, added: {len(all_added_entities)}), "
+            f"{len(final_relation_pairs)} relations"
+        )
+
+    except Exception as e:
+        logger.error(
+            f"Failed to update entity-relation index for document {doc_id}: {e}"
+        )
+    finally:
+        logger.debug(
+            "[merge_singleThreadFast] phase3 doc=%s elapsed=%.4fs",
+            doc_id,
+            time.perf_counter() - phase3_start,
+        )
+
+
+def _log_merge_single_thread_slowest(
+    phase: str,
+    doc_id: str,
+    timings: list[tuple[float, str]],
+    *,
+    top_n: int = 10,
+) -> None:
+    """Log the slowest items in a merge phase (debug only)."""
+    if not timings:
+        return
+    timings_sorted = sorted(timings, key=lambda x: x[0], reverse=True)
+    total = sum(t for t, _ in timings_sorted)
+    logger.debug(
+        "[merge_singleThreadFast] %s doc=%s count=%d total=%.4fs avg=%.4fs",
+        phase,
+        doc_id,
+        len(timings_sorted),
+        total,
+        total / len(timings_sorted),
+    )
+    for elapsed, label in timings_sorted[:top_n]:
+        logger.debug(
+            "[merge_singleThreadFast] %s doc=%s slow item=%s elapsed=%.4fs",
+            phase,
+            doc_id,
+            label,
+            elapsed,
+        )
+
+
+async def merge_nodes_and_edges_singleThreadFast(
+    chunk_results: list,
+    knowledge_graph_inst: BaseGraphStorage,
+    entity_vdb: BaseVectorStorage,
+    relationships_vdb: BaseVectorStorage,
+    global_config: dict[str, str],
+    full_entities_storage: BaseKVStorage = None,
+    full_relations_storage: BaseKVStorage = None,
+    doc_id: str = None,
+    pipeline_status: dict = None,
+    pipeline_status_lock=None,
+    llm_response_cache: BaseKVStorage | None = None,
+    entity_chunks_storage: BaseKVStorage | None = None,
+    relation_chunks_storage: BaseKVStorage | None = None,
+    current_file_number: int = 0,
+    total_files: int = 0,
+    file_path: str = "unknown_source",
+    is_vector: bool = True,
+) -> None:
+    """
+    Single-thread merge path for offline raw-data graph construction.
+
+    Processes entities and relationships sequentially without keyed locks or merge-level
+    task pools. Reuses _merge_nodes_then_upsert and _merge_edges_then_upsert.
+  """
+    merge_total_start = time.perf_counter()
+    if not is_vector:
+        entity_vdb = None
+        relationships_vdb = None
+
+    if pipeline_status is not None and pipeline_status_lock is not None:
+        async with pipeline_status_lock:
+            if pipeline_status.get("cancellation_requested", False):
+                raise PipelineCancelledException("User cancelled during merge phase")
+
+    aggregate_start = time.perf_counter()
+    all_nodes = defaultdict(list)
+    all_edges = defaultdict(list)
+
+    for maybe_nodes, maybe_edges in chunk_results:
+        for entity_name, entities in maybe_nodes.items():
+            all_nodes[entity_name].extend(entities)
+        for edge_key, edges in maybe_edges.items():
+            sorted_edge_key = tuple(sorted(edge_key))
+            all_edges[sorted_edge_key].extend(edges)
+
+    total_entities_count = len(all_nodes)
+    total_relations_count = len(all_edges)
+    logger.debug(
+        "[merge_singleThreadFast] aggregate doc=%s file=%s chunks=%d entities=%d edges=%d elapsed=%.4fs",
+        doc_id,
+        file_path,
+        len(chunk_results),
+        total_entities_count,
+        total_relations_count,
+        time.perf_counter() - aggregate_start,
+    )
+
+    log_message = f"Merging stage {current_file_number}/{total_files}: {file_path} (singleThreadFast)"
+    logger.info(log_message)
+    if pipeline_status is not None and pipeline_status_lock is not None:
+        async with pipeline_status_lock:
+            pipeline_status["latest_message"] = log_message
+            pipeline_status["history_messages"].append(log_message)
+
+    # Phase 1: entities (sequential)
+    log_message = (
+        f"Phase 1: Processing {total_entities_count} entities from {doc_id} "
+        f"(singleThreadFast)"
+    )
+    logger.info(log_message)
+    if pipeline_status is not None and pipeline_status_lock is not None:
+        async with pipeline_status_lock:
+            pipeline_status["latest_message"] = log_message
+            pipeline_status["history_messages"].append(log_message)
+
+    processed_entities = []
+    phase1_start = time.perf_counter()
+    entity_timings: list[tuple[float, str]] = []
+    for entity_name in sorted(all_nodes):
+        if pipeline_status is not None and pipeline_status_lock is not None:
+            async with pipeline_status_lock:
+                if pipeline_status.get("cancellation_requested", False):
+                    raise PipelineCancelledException(
+                        "User cancelled during entity merge"
+                    )
+
+        entity_start = time.perf_counter()
+        try:
+            entity_data = await _merge_nodes_then_upsert(
+                entity_name,
+                all_nodes[entity_name],
+                knowledge_graph_inst,
+                entity_vdb,
+                global_config,
+                pipeline_status,
+                pipeline_status_lock,
+                llm_response_cache,
+                entity_chunks_storage,
+                is_debug=False,
+            )
+            processed_entities.append(entity_data)
+        except Exception as e:
+            import traceback
+
+            error_msg = f"Error processing entity `{entity_name}`: {e}"
+            logger.error(error_msg)
+            logger.error(traceback.format_exc())
+            try:
+                if pipeline_status is not None and pipeline_status_lock is not None:
+                    async with pipeline_status_lock:
+                        pipeline_status["latest_message"] = error_msg
+                        pipeline_status["history_messages"].append(error_msg)
+            except Exception as status_error:
+                logger.error(f"Failed to update pipeline status: {status_error}")
+            raise create_prefixed_exception(e, f"`{entity_name}`") from e
+        else:
+            entity_elapsed = time.perf_counter() - entity_start
+            entity_timings.append((entity_elapsed, f"entity `{entity_name}`"))
+            logger.debug(
+                "[merge_singleThreadFast] phase1 entity `%s` doc=%s elapsed=%.4fs",
+                entity_name,
+                doc_id,
+                entity_elapsed,
+            )
+
+    _log_merge_single_thread_slowest("phase1", doc_id, entity_timings)
+    logger.debug(
+        "[merge_singleThreadFast] phase1 doc=%s finished count=%d elapsed=%.4fs",
+        doc_id,
+        total_entities_count,
+        time.perf_counter() - phase1_start,
+    )
+
+    # Phase 2: relationships (sequential)
+    log_message = (
+        f"Phase 2: Processing {total_relations_count} relations from {doc_id} "
+        f"(singleThreadFast)"
+    )
+    logger.info(log_message)
+    if pipeline_status is not None and pipeline_status_lock is not None:
+        async with pipeline_status_lock:
+            pipeline_status["latest_message"] = log_message
+            pipeline_status["history_messages"].append(log_message)
+
+    processed_edges = []
+    all_added_entities = []
+
+    phase2_start = time.perf_counter()
+    edge_timings: list[tuple[float, str]] = []
+    for edge_key in sorted(all_edges, key=lambda k: (k[0], k[1])):
+        if pipeline_status is not None and pipeline_status_lock is not None:
+            async with pipeline_status_lock:
+                if pipeline_status.get("cancellation_requested", False):
+                    raise PipelineCancelledException(
+                        "User cancelled during relation merge"
+                    )
+
+        sorted_edge_key = sorted([edge_key[0], edge_key[1]])
+        edge_label = f"edge `{sorted_edge_key[0]}`~`{sorted_edge_key[1]}`"
+        edge_start = time.perf_counter()
+        added_entities: list = []
+        try:
+            edge_data = await _merge_edges_then_upsert(
+                edge_key[0],
+                edge_key[1],
+                all_edges[edge_key],
+                knowledge_graph_inst,
+                relationships_vdb,
+                entity_vdb,
+                global_config,
+                pipeline_status,
+                pipeline_status_lock,
+                llm_response_cache,
+                added_entities,
+                relation_chunks_storage,
+                entity_chunks_storage,
+                False,
+            )
+            if edge_data is not None:
+                processed_edges.append(edge_data)
+            all_added_entities.extend(added_entities)
+        except Exception as e:
+            error_msg = f"Error processing relation `{sorted_edge_key}`: {e}"
+            logger.error(error_msg)
+            try:
+                if pipeline_status is not None and pipeline_status_lock is not None:
+                    async with pipeline_status_lock:
+                        pipeline_status["latest_message"] = error_msg
+                        pipeline_status["history_messages"].append(error_msg)
+            except Exception as status_error:
+                logger.error(f"Failed to update pipeline status: {status_error}")
+            raise create_prefixed_exception(e, f"{sorted_edge_key}") from e
+        else:
+            edge_elapsed = time.perf_counter() - edge_start
+            edge_timings.append((edge_elapsed, edge_label))
+            logger.debug(
+                "[merge_singleThreadFast] phase2 %s doc=%s elapsed=%.4fs",
+                edge_label,
+                doc_id,
+                edge_elapsed,
+            )
+
+    _log_merge_single_thread_slowest("phase2", doc_id, edge_timings)
+    logger.debug(
+        "[merge_singleThreadFast] phase2 doc=%s finished count=%d elapsed=%.4fs",
+        doc_id,
+        total_relations_count,
+        time.perf_counter() - phase2_start,
+    )
+
+    # Phase 3: per-document indexes
+    await _finalize_doc_entity_relation_index_singleThreadFast(
+        processed_entities=processed_entities,
+        all_added_entities=all_added_entities,
+        processed_edges=processed_edges,
+        doc_id=doc_id,
+        full_entities_storage=full_entities_storage,
+        full_relations_storage=full_relations_storage,
+        pipeline_status=pipeline_status,
+        pipeline_status_lock=pipeline_status_lock,
+    )
+
+    log_message = (
+        f"Completed merging: {len(processed_entities)} entities, "
+        f"{len(all_added_entities)} extra entities, {len(processed_edges)} relations "
+        f"(singleThreadFast)"
+    )
+    logger.info(log_message)
+    if pipeline_status is not None and pipeline_status_lock is not None:
+        async with pipeline_status_lock:
+            pipeline_status["latest_message"] = log_message
+            pipeline_status["history_messages"].append(log_message)
+
+    logger.debug(
+        "[merge_singleThreadFast] total doc=%s file=%s entities=%d relations=%d elapsed=%.4fs",
+        doc_id,
+        file_path,
+        total_entities_count,
+        total_relations_count,
+        time.perf_counter() - merge_total_start,
+    )
+
+
 async def extract_entities(
     chunks: dict[str, TextChunkSchema],
     global_config: dict[str, str],
